@@ -6,7 +6,7 @@ services:
   # https://yaptide.github.io/for_developers/backend/docker-deployment/#result-storage; the key pair is fixed after the
   # first start - a new secret for the same key id stops Garage from starting
   garage:
-    image: dxflrs/garage:v2.4.1
+    image: dxflrs/garage:v2.6.0
     container_name: yaptide_garage
     restart: unless-stopped
     command: ["/garage", "server", "--single-node", "--default-bucket"]
