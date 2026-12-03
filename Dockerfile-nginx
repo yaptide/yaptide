@@ -11,7 +11,7 @@ RUN openssl req -new -newkey rsa:2048 -days 365 -nodes -x509 \
 
 
 # Stage 2: Serve the nginx proxy
-FROM nginx:1.25-alpine
+FROM nginx:alpine
 
 # Configure Nginx to serve as the proxy
 RUN rm /etc/nginx/conf.d/default.conf
