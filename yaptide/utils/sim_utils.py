@@ -1,40 +1,43 @@
 import copy
-import json
 import logging
 import re
 from pathlib import Path
-from typing import Optional
+from typing import Callable, Optional
 
-from pymchelper.estimator import Estimator
-from pymchelper.writers.json import JsonWriter
+import numpy as np
 from pymchelper.flair.Input import Card
 from converter.api import get_parser_from_str, run_parser
+from yaptide.batch import result_format, results_merger
 from yaptide.utils.enums import InputType, SimulationType
 
 NSTAT_MATCH = r"NSTAT\s*\d*\s*\d*"
 
 
-def estimators_to_list(estimators_dict: dict, dir_path: Path) -> list[dict]:
-    """Convert simulation output to JSON dictionary representation (to be consumed by UI)"""
-    if not estimators_dict:
-        return {"message": "No estimators"}
+def json_pages(name: str, number: int, page: dict, values: np.ndarray) -> dict:  # skipcq: PYL-W0613
+    """A merged page as JSON, values included: what POST /results takes"""
+    return result_format.json_page(page, values.tolist())
 
-    # result_dict is a dictionary, which is later converted to json
-    # to provide readable API response for fronted
-    # keys in results_dict are estimator names, values are the estimator objects
-    result_estimators = []
-    estimator: Estimator
-    for estimator_key, estimator in estimators_dict.items():
-        filepath = dir_path / estimator_key
-        writer = JsonWriter(str(filepath), None)
-        writer.write(estimator)
 
-        with open(writer.filename, "r") as json_file:
-            est_dict = json.load(json_file)
-            est_dict["name"] = estimator_key
-            result_estimators.append(est_dict)
+def merge_simulation_outputs(output_dirs: list[Path], store: Optional[Callable] = None) -> list[dict]:
+    """Merge the result files (SHIELD-HIT12A .bdo, FLUKA *_fort.*) of all tasks into estimators for the UI
 
-    return result_estimators
+    Each page is aggregated by its normalisation and averages are weighted by primaries
+    (yaptide/batch/results_merger.py). One estimator is merged at a time, one file at a time, and each of its pages
+    goes to store(estimator name, page number, page without values, values) before the next estimator is read; the
+    estimators hold what store returned for their pages, by default the pages as JSON with their values.
+    The list is sorted by name, the same for every merge.
+    """
+    missing = [str(path) for path in output_dirs if not path.is_dir()]
+    if missing:
+        # a merge without some tasks would be stored as the whole result
+        raise FileNotFoundError(f"Task outputs missing: {', '.join(missing)}")
+    files = [
+        str(file) for path in output_dirs for pattern in ("*.bdo", "*_fort.*") for file in sorted(path.glob(pattern))
+    ]
+    if not files:
+        return []
+    estimators, _ = results_merger.write_pages(files, store or json_pages)
+    return estimators
 
 
 def get_json_type(payload_dict: dict) -> InputType:

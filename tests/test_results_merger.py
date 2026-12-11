@@ -1,0 +1,281 @@
+"""Merging result files into pages, one estimator at a time, and the Celery task that merges the tasks' files"""
+
+import gc
+import json
+import os
+import shutil
+import subprocess
+import sys
+import weakref
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+from yaptide.batch import result_format, results_merger
+from yaptide.celery import tasks
+from yaptide.utils.enums import EntityState
+from yaptide.utils.sim_utils import merge_simulation_outputs
+
+BDO_DIR = Path(__file__).resolve().parent / "res" / "bdo"
+TASK_DIRS = [BDO_DIR / "task_1", BDO_DIR / "task_2"]
+
+
+def page_files(page_dir: Path) -> dict:
+    """The objects of a page written into a directory: name -> bytes"""
+    return {path.relative_to(page_dir).as_posix(): path.read_bytes() for path in page_dir.rglob("*") if path.is_file()}
+
+
+@pytest.mark.parametrize("compress", [True, False])
+def test_pages_hold_the_merged_results(tmp_path: Path, compress: bool):
+    """The cluster's merge (results_merger.py) gives the backend's merge, as float32, with a manifest of every object"""
+    files = [str(path) for task_dir in TASK_DIRS for path in sorted(task_dir.glob("*.bdo"))]
+
+    manifest = results_merger.write_directory(files, tmp_path, compress)
+
+    expected = {estimator["name"]: estimator for estimator in merge_simulation_outputs(TASK_DIRS)}
+    assert manifest["primaries"] == 400
+    assert [estimator["name"] for estimator in manifest["estimators"]] == sorted(expected)
+    for estimator in manifest["estimators"]:
+        assert estimator["metadata"] == expected[estimator["name"]]["metadata"]
+        for page, expected_page in zip(estimator["pages"], expected[estimator["name"]]["pages"], strict=True):
+            page_dir = tmp_path / estimator["name"] / str(page["page_number"])
+            objects = page_files(page_dir)
+            assert {
+                name: {"size": len(body), "md5": result_format.body_md5(body)} for name, body in objects.items()
+            } == (page["files"])
+            stored = result_format.json_page(*result_format.read_page(objects))
+            values, expected_values = stored["data"].pop("values"), expected_page["data"]["values"]
+            np.testing.assert_allclose(values, np.float32(expected_values), rtol=1e-7)
+            assert stored == dict(expected_page, data={k: v for k, v in expected_page["data"].items() if k != "values"})
+
+
+def test_one_estimator_at_a_time(monkeypatch):
+    """An estimator's pages are handed on before the files of the next estimator are read, one file at a time"""
+    events = []
+    read = results_merger.read_estimator
+    monkeypatch.setattr(
+        results_merger,
+        "read_estimator",
+        lambda file: events.append(("read", Path(file).name)) or read(file),
+    )
+
+    def store(name, number, page, values):
+        """Notes the page"""
+        events.append(("store", name))
+        return {}
+
+    files = [str(path) for task_dir in TASK_DIRS for path in sorted(task_dir.glob("*.bdo"))]
+    results_merger.write_pages(files, store)
+
+    names = [name.rsplit("_", 1)[0] for kind, name in events if kind == "read"]
+    stores = [name for kind, name in events if kind == "store"]
+    # each estimator: its two task files read, then its pages stored, before the next one's files are read
+    order = [(kind, name if kind == "store" else name.rsplit("_", 1)[0]) for kind, name in events]
+    for estimator in sorted(set(stores)):
+        first_store = order.index(("store", estimator))
+        assert all(order.index(("read", other)) > first_store for other in names if other > estimator)
+        assert names.count(estimator) == 2
+
+
+def test_merger_command_line(tmp_path: Path):
+    """Run as a script: patterns quoted, a manifest and pages written; nothing to merge fails"""
+    output = tmp_path / "out"
+    assert results_merger.main(["--output_dir", str(output), str(BDO_DIR / "task_*" / "*.bdo")]) == 0
+    assert json.loads((output / "results.json").read_text())["estimators"]
+    assert results_merger.main(["--output_dir", str(tmp_path / "none"), str(tmp_path / "*.bdo")]) == 1
+
+
+def test_stdlib_reads_and_writes_pages_without_numpy(tmp_path: Path):
+    """The uploader turns convertmc's JSON into pages with the standard library only (a cluster's plain Python)"""
+    script = (
+        "import sys, json; sys.modules['numpy'] = None; sys.modules['zstandard'] = None; "
+        f"sys.path.insert(0, {str(Path(result_format.__file__).parent)!r}); import result_format as rf; "
+        "files = rf.page_files({'dimensions': 1, 'data': {'unit': 'Gy', 'name': 'dose'}}, [0.0] * 70000 + [1.5]); "
+        "page, values = rf.read_page(files); "
+        "assert values[-1] == 1.5 and len(values) == 70001 and page['data']['unit'] == 'Gy'; "
+        "assert 'zstd' not in files['zarr.json'].decode()"
+    )
+    result = subprocess.run([sys.executable, "-I", "-S", "-c", script], capture_output=True, text=True, check=False)
+    assert result.returncode == 0, result.stderr
+
+
+def test_pages_open_with_zarr(tmp_path: Path):
+    """Any Zarr v3 reader opens a page: zarr-python here, zarrita.js in the browser"""
+    zarr = pytest.importorskip("zarr")
+    values = np.zeros(200_000)
+    values[123_456] = 2.5
+    values[:10] = np.arange(10)
+    for compress in (True, False):
+        page_dir = tmp_path / str(compress)
+        for name, body in result_format.page_files({"dimensions": 1, "data": {}}, values, compress).items():
+            (page_dir / name).parent.mkdir(parents=True, exist_ok=True)
+            (page_dir / name).write_bytes(body)
+        array = zarr.open_array(str(page_dir), mode="r")
+        np.testing.assert_array_equal(array[:], values.astype(np.float32))
+        assert array.attrs["yaptide_page"] == {"dimensions": 1, "data": {}}
+
+
+def test_empty_chunks_are_left_out():
+    """A sparse result takes little space even without compression: chunks of zeros are only marked in the index"""
+    values = np.zeros(10 * result_format.CHUNK_ITEMS)
+    values[5] = 1.0
+    files = result_format.page_files({"dimensions": 1, "data": {}}, values, compress=False)
+    assert len(files["c/0"]) == result_format.CHUNK_ITEMS * result_format.ITEM_SIZE + 10 * 16
+
+
+def test_estimators_are_freed_before_the_next_file_is_read(monkeypatch):
+    """No more than the merged estimator is in memory when a file is read: not the task's before it, nor the estimator
+    merged before
+    """
+    alive = []
+    read = results_merger.read_estimator
+
+    def read_and_count(file):
+        """Counts the estimators in memory, then reads"""
+        gc.collect()
+        counts.append(sum(reference() is not None for reference in alive))
+        estimator = read(file)
+        alive.append(weakref.ref(estimator))
+        return estimator
+
+    counts = []
+    monkeypatch.setattr(results_merger, "read_estimator", read_and_count)
+    # three tasks, so that a file is read after one was added to the sum
+    files = [str(path) for task_dir in TASK_DIRS + TASK_DIRS[:1] for path in sorted(task_dir.glob("*.bdo"))]
+
+    results_merger.write_pages(files, lambda *page: {})
+
+    assert counts == [0, 1, 1] * 4
+
+
+@pytest.mark.parametrize("name", ["entrance", "peak", "yz_profile", "z_profile"])
+def test_a_file_cut_short_is_never_merged_as_whole(tmp_path: Path, name: str):
+    """Wherever a task's file ends, merging it says which file it is, or all its values were there (what follows the
+    last page's values may be missing)
+    """
+    whole, task = TASK_DIRS[0] / f"{name}_0001.bdo", TASK_DIRS[1] / f"{name}_0002.bdo"
+    expected = [page.data_raw for page in results_merger.merge_estimator_files([str(whole), str(task)]).pages]
+    body = task.read_bytes()
+    short = tmp_path / task.name
+    cut_short = 0
+    for size in range(0, len(body), len(body) // 40):
+        short.write_bytes(body[:size])
+        try:
+            merged = results_merger.merge_estimator_files([str(whole), str(short)])
+        except results_merger.ResultFileError as error:
+            assert error.file == str(short)
+            cut_short += 1
+        else:
+            for page, values in zip(merged.pages, expected, strict=True):
+                np.testing.assert_array_equal(page.data_raw, values)
+    assert cut_short
+
+
+def test_a_file_gone_is_named(tmp_path: Path):
+    """A file removed before it is read"""
+    with pytest.raises(results_merger.ResultFileError):
+        results_merger.merge_estimator_files([str(tmp_path / "gone_0001.bdo")])
+
+
+@pytest.fixture
+def merge_task(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """Runs the merge task on copies of the tasks' directories; what it sent to the backend, the results of the tasks"""
+    sent = {"states": [], "estimators": None, "logfiles": None}
+    monkeypatch.setattr(tasks, "post_update", lambda update: sent["states"].append(update["job_state"]))
+
+    def send_results(simulation_id, update_key, estimators):
+        """Notes the estimators"""
+        sent["estimators"] = estimators
+        return True
+
+    def send_logfiles(simulation_id, update_key, logfiles):
+        """Notes the logfiles"""
+        sent["logfiles"] = logfiles
+        return True
+
+    monkeypatch.setattr(tasks, "send_simulation_results", send_results)
+    monkeypatch.setattr(tasks, "send_simulation_logfiles", send_logfiles)
+
+    def run(*kinds, keep=False):
+        """Merges the results of tasks: a directory to copy, None for a task that failed"""
+        results = []
+        for number, kind in enumerate(kinds):
+            result = {"simulation_id": 1, "update_key": "key"}
+            if kind is None:
+                result["logfiles"] = {f"shieldhit_{number:04d}.log": "failed"}
+            else:
+                output_dir = shutil.copytree(kind, tmp_path / f"{tasks.WORK_DIR_PREFIX}{number}")
+                result.update(output_dir=str(output_dir), keep_output_dir=keep)
+            results.append(result)
+        return sent, results
+
+    return run
+
+
+@pytest.mark.parametrize("order", [(0, None, 1), (None, 0, 1), (0, 1, None)])
+def test_a_failed_task_does_not_change_the_weights(merge_task, order: tuple):
+    """The tasks merged are weighted by their primaries, wherever in the list a failed one is"""
+    sent, results = merge_task(*(None if task is None else TASK_DIRS[task] for task in order))
+
+    tasks.merge_results(results)
+
+    assert sent["states"] == [EntityState.MERGING_RUNNING.value]
+    assert len(sent["logfiles"]) == 1
+    assert sent["estimators"] == merge_simulation_outputs(TASK_DIRS)
+    assert not any(Path(result["output_dir"]).exists() for result in results if "output_dir" in result)
+
+
+def test_a_simulation_without_results_fails(merge_task):
+    """Every task failed: the simulation does not stay merging"""
+    sent, results = merge_task(None, None)
+
+    tasks.merge_results(results)
+
+    assert sent["states"] == [EntityState.MERGING_RUNNING.value, EntityState.FAILED.value]
+    assert sent["estimators"] is None and len(sent["logfiles"]) == 2
+
+
+@pytest.mark.parametrize("damage", ["cut short", "directory gone", "older worker"])
+def test_a_simulation_that_cannot_be_merged_fails(merge_task, damage: str):
+    """No results of only some of the tasks: the simulation fails, the directories are removed"""
+    sent, results = merge_task(*TASK_DIRS)
+    if damage == "cut short":
+        file = Path(results[1]["output_dir"]) / "peak_0002.bdo"
+        file.write_bytes(file.read_bytes()[:1000])
+    elif damage == "directory gone":
+        shutil.rmtree(results[1]["output_dir"])
+    else:
+        results.append({"estimators": [], "simulation_id": 1, "update_key": "key"})
+    output_dirs = [Path(result["output_dir"]) for result in results if "output_dir" in result]
+
+    tasks.merge_results(results)
+
+    assert sent["states"] == [EntityState.MERGING_RUNNING.value, EntityState.FAILED.value]
+    assert sent["estimators"] is None
+    assert not any(output_dir.exists() for output_dir in output_dirs)
+
+
+def test_kept_directories_stay(merge_task):
+    """The directories of tasks run with keep_tmp_files"""
+    _, results = merge_task(*TASK_DIRS, keep=True)
+    tasks.merge_results(results)
+    assert all(Path(result["output_dir"]).is_dir() for result in results)
+
+
+def test_stale_work_dirs_are_removed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """Only the tasks' directories nobody wrote to for a week"""
+    monkeypatch.setattr(tasks, "get_tmp_dir", lambda: tmp_path)
+    old = tasks.time.time() - tasks.STALE_WORK_DIR_SECONDS - 60
+    for name in ("stale", "writing", "other"):
+        prefix = "" if name == "other" else tasks.WORK_DIR_PREFIX
+        work_dir = tmp_path / f"{prefix}{name}"
+        work_dir.mkdir()
+        (work_dir / "shieldhit_0001.log").touch()
+        for path in (work_dir / "shieldhit_0001.log", work_dir):
+            os.utime(path, (old, old))
+    os.utime(tmp_path / f"{tasks.WORK_DIR_PREFIX}writing" / "shieldhit_0001.log")
+
+    tasks.remove_stale_work_dirs()
+
+    assert {path.name for path in tmp_path.iterdir()} == {f"{tasks.WORK_DIR_PREFIX}writing", "other"}
