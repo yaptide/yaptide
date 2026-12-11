@@ -18,7 +18,7 @@ import logging
 import math
 import sys
 from pathlib import Path
-from typing import Callable, Iterator, List, Optional, Tuple
+from typing import Callable, List, Optional, Tuple
 
 import numpy as np
 from pymchelper.estimator import Estimator
@@ -132,6 +132,19 @@ def add_estimator(result: Estimator, estimator: Estimator) -> None:
     result.number_of_primaries += estimator.number_of_primaries
 
 
+def add_file(result: Estimator, file: str, first_file: str) -> None:
+    """Reads a task's file and adds it to the sum of the files before it, which starts with first_file. A function of
+    its own, so that the file's arrays can go before the next one is read
+    """
+    estimator = read_estimator(file)
+    # a file cut short between pages reads whole, with fewer pages: the shorter one is named
+    if len(estimator.pages) != len(result.pages):
+        counts = {first_file: len(result.pages), file: len(estimator.pages)}
+        short = min(counts, key=counts.get)
+        raise ResultFileError(short, f"pages of the task files differ: {counts}")
+    add_estimator(result, estimator)
+
+
 def merge_estimator_files(files: List[str]) -> Optional[Estimator]:
     """Merges one estimator's task files, reading one file at a time: each page aggregated by its normalisation,
     averages weighted by primaries, as pymchelper's fromfilelist does. None when the estimator has no pages.
@@ -145,35 +158,13 @@ def merge_estimator_files(files: List[str]) -> Optional[Estimator]:
         if is_averaged(page):
             page.data_raw = page.data_raw * result.number_of_primaries
     for file in files[1:]:
-        estimator = read_estimator(file)
-        # a file cut short between pages reads whole, with fewer pages: the shorter one is named
-        if len(estimator.pages) != len(result.pages):
-            counts = {files[0]: len(result.pages), file: len(estimator.pages)}
-            short = min(counts, key=counts.get)
-            raise ResultFileError(short, f"pages of the task files differ: {counts}")
-        add_estimator(result, estimator)
-        # the file's arrays go before the next one is read
-        del estimator
+        add_file(result, file, files[0])
         collect_garbage()
     for page in result.pages:
         if is_averaged(page):
             page.data_raw /= result.number_of_primaries
     result.file_counter = len(files)
     return result
-
-
-def merged_estimators(files: List[str]) -> Iterator[Tuple[str, Estimator]]:
-    """The merged estimators of the result files (SHIELD-HIT12A .bdo, FLUKA *_fort.*), by name, one at a time: the
-    next one is merged when the caller asks for it, and has let go of the one before
-    """
-    for name, group in sorted(group_input_files(sorted(files)).items()):
-        estimator = merge_estimator_files(group)
-        if estimator:
-            estimator.file_corename = name
-            yield name, estimator
-        # the next estimator is merged once this one is gone
-        del estimator
-        collect_garbage()
 
 
 def estimator_metadata(estimator: Estimator) -> dict:
@@ -210,22 +201,37 @@ def page_values(page: Page) -> np.ndarray:
     return np.ravel(page.data_raw)
 
 
+def write_estimator(
+    name: str, files: List[str], store: Callable[[str, int, dict, np.ndarray], dict]
+) -> Optional[Tuple[dict, int]]:
+    """Merges one estimator's task files and hands its pages to store; returns the estimator's entry and its primaries,
+    None when it has no pages. A function of its own, so that the estimator can go before the next one is merged
+    """
+    estimator = merge_estimator_files(files)
+    if not estimator:
+        return None
+    estimator.file_corename = name
+    entries = []
+    for page in estimator.pages:
+        page_dict = page_without_values(estimator, page)
+        number = int(page_dict["metadata"].get("page_number", len(entries)))
+        entries.append(store(name, number, page_dict, page_values(page)))
+    entry = {"name": name, "metadata": estimator_metadata(estimator), "pages": entries}
+    return entry, int(estimator.number_of_primaries)
+
+
 def write_pages(files: List[str], store: Callable[[str, int, dict, np.ndarray], dict]) -> Tuple[List[dict], int]:
-    """Merges the result files and hands every page to store(estimator name, page number, page without values,
-    values), one estimator at a time; returns the estimators (name, metadata and what store returned for each page)
-    and the primaries merged
+    """Merges the result files (SHIELD-HIT12A .bdo, FLUKA *_fort.*) and hands every page to store(estimator name, page
+    number, page without values, values), one estimator at a time, by name; returns the estimators (name, metadata and
+    what store returned for each page) and the primaries merged
     """
     estimators, primaries = [], 0
-    for name, estimator in merged_estimators(files):
-        entries = []
-        for page in estimator.pages:
-            page_dict = page_without_values(estimator, page)
-            number = int(page_dict["metadata"].get("page_number", len(entries)))
-            entries.append(store(name, number, page_dict, page_values(page)))
-        estimators.append({"name": name, "metadata": estimator_metadata(estimator), "pages": entries})
-        primaries = max(primaries, int(estimator.number_of_primaries))
-        # merged_estimators frees it before it merges the next one
-        del estimator, page
+    for name, group in sorted(group_input_files(sorted(files)).items()):
+        written = write_estimator(name, group, store)
+        collect_garbage()
+        if written:
+            estimators.append(written[0])
+            primaries = max(primaries, written[1])
     return estimators, primaries
 
 
