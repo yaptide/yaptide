@@ -31,9 +31,7 @@ def merge_simulation_outputs(output_dirs: list[Path], store: Optional[Callable] 
     if missing:
         # a merge without some tasks would be stored as the whole result
         raise FileNotFoundError(f"Task outputs missing: {', '.join(missing)}")
-    files = [
-        str(file) for path in output_dirs for pattern in ("*.bdo", "*_fort.*") for file in sorted(path.glob(pattern))
-    ]
+    files = [str(file) for path in output_dirs for file in results_merger.result_files(path)]
     if not files:
         return []
     estimators, _ = results_merger.write_pages(files, store or json_pages)

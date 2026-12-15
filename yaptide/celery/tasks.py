@@ -8,6 +8,7 @@ from pathlib import Path
 import threading
 from typing import Optional
 
+from yaptide.batch import results_merger
 from yaptide.batch.batch_methods import post_update
 from yaptide.celery.utils.pymc import (
     command_to_run_fluka,
@@ -185,9 +186,9 @@ def run_single_simulation_for_shieldhit(
         simulated_primaries, requested_primaries = read_file_offline(task_monitor.path_to_monitor)
 
     # both simulation execution and monitoring process are finished now, the result files are complete
-    output_files = sorted(Path(tmp_work_dir).glob("*.bdo"))
+    output_files = results_merger.result_files(Path(tmp_work_dir))
     if not output_files:
-        logging.error("No *.bdo files found in %s", tmp_work_dir)
+        logging.error("No result files (*.bdo) found in %s", tmp_work_dir)
 
     return SimulationTaskResult(
         process_exit_success=process_exit_success,
@@ -232,9 +233,9 @@ def run_single_simulation_for_fluka(
     # fluka copies the file back to main directory from temporary directory
 
     # both simulation execution and monitoring process are finished now, the result files are complete
-    output_files = sorted(Path(tmp_work_dir).glob("*_fort.*"))
+    output_files = results_merger.result_files(Path(tmp_work_dir))
     if not output_files:
-        logging.error("No *_fort.* files found in %s", tmp_work_dir)
+        logging.error("No result files (*_fort.*) found in %s", tmp_work_dir)
 
     return SimulationTaskResult(
         process_exit_success=process_exit_success,

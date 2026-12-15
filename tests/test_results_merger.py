@@ -279,3 +279,63 @@ def test_stale_work_dirs_are_removed(tmp_path: Path, monkeypatch: pytest.MonkeyP
     tasks.remove_stale_work_dirs()
 
     assert {path.name for path in tmp_path.iterdir()} == {f"{tasks.WORK_DIR_PREFIX}writing", "other"}
+
+
+def test_result_files(tmp_path: Path):
+    """SHIELD-HIT12A's .bdo and FLUKA's *_fort.* are result files; the inputs beside them are not"""
+    for name in ("dose_0001.bdo", "run001_fort.21", "beam.dat", "run.inp"):
+        (tmp_path / name).write_bytes(b"")
+    (tmp_path / "dir.bdo").mkdir()
+
+    assert [path.name for path in results_merger.result_files(tmp_path)] == ["dose_0001.bdo", "run001_fort.21"]
+
+
+def with_pages_as(monkeypatch, change):
+    """Makes every file read have its pages changed by change(page)"""
+    fromfile = results_merger.fromfile
+
+    def read(file):
+        """Reads the file and changes its pages"""
+        estimator = fromfile(file)
+        for page in estimator.pages:
+            change(page)
+        return estimator
+
+    monkeypatch.setattr(results_merger, "fromfile", read)
+
+
+def test_phase_space_pages_are_left_out(monkeypatch):
+    """MCPL pages hold particles, not bins: an estimator of only those is not merged, whatever their size"""
+
+    def as_mcpl(page):
+        """A phase-space dump of another size than the bins"""
+        page.dettyp = results_merger.SHDetType.mcpl
+        page.data_raw = np.arange(7.0)
+
+    with_pages_as(monkeypatch, as_mcpl)
+    files = [str(task_dir / "peak_0001.bdo") for task_dir in TASK_DIRS[:1]] + [str(TASK_DIRS[1] / "peak_0002.bdo")]
+
+    assert results_merger.merge_estimator_files(files) is None
+
+
+@pytest.mark.parametrize(
+    "aggregation, combine",
+    [
+        ("Sum", lambda first, second: first + second),
+        ("Concatenation", lambda first, second: np.concatenate((first, second))),
+        ("NoAggregation", lambda first, second: first),
+    ],
+)
+def test_pages_not_averaged_use_pymchelper_aggregators(monkeypatch, aggregation: str, combine):
+    """Pages summed, concatenated or taken from the first file, as pymchelper's aggregators do"""
+    files = [str(TASK_DIRS[0] / "z_profile_0001.bdo"), str(TASK_DIRS[1] / "z_profile_0002.bdo")]
+    first, second = (results_merger.read_estimator(file).pages[0].data_raw.copy() for file in files)
+
+    def normalised(page):
+        """A page of the given aggregation"""
+        page.page_normalized = getattr(results_merger.AggregationType, aggregation)
+
+    with_pages_as(monkeypatch, normalised)
+    merged = results_merger.merge_estimator_files(files)
+
+    np.testing.assert_array_equal(merged.pages[0].data_raw, combine(first, second))

@@ -21,11 +21,10 @@ from pathlib import Path
 from typing import Callable, List, Optional, Tuple
 
 import numpy as np
+from pymchelper.averaging import Aggregator, ConcatenatingAggregator, NoAggregator, SumAggregator
 from pymchelper.estimator import Estimator
 from pymchelper.input_output import AggregationType, fromfile, group_input_files
 from pymchelper.page import Page
-from pymchelper.readers.shieldhit.general import SHReaderFactory
-from pymchelper.readers.shieldhit.reader_bdo2019 import SHReaderBDO2019
 from pymchelper.shieldhit.detector.detector_type import SHDetType
 
 try:
@@ -55,46 +54,49 @@ class ResultFileError(ValueError):
         self.file = file
 
 
-def read_bdo(file: str) -> Optional[Estimator]:
-    """Reads a SHIELD-HIT12A file of the token format of 2019 with pymchelper's reader of that format, once:
-    pymchelper's fromfile first tries the file as FLUKA's (whose reader takes the magic number for the length of a
-    record, and reads the whole file into it), then looks for its format, before it reads the file once more
+def is_result_file(path: Path) -> bool:
+    """Whether a file of a task's directory is a result file: SHIELD-HIT12A's *.bdo or FLUKA's *_fort.*. The
+    simulators name these files themselves; what format a file is in is left to pymchelper
     """
-    estimator = Estimator()
-    estimator.file_counter = 1
-    if not SHReaderBDO2019(file).read(estimator):
-        return None
-    return estimator
+    return path.is_file() and (path.suffix == ".bdo" or "_fort." in path.name)
 
 
-def read_whole(file: str) -> Optional[Estimator]:
-    """Reads a result file with all its pages"""
-    if file.endswith(".bdo") and SHReaderFactory(file).get_reader() is SHReaderBDO2019:
-        return read_bdo(file)
-    return fromfile(file)
+def result_files(directory: Path) -> List[Path]:
+    """The result files of a task's directory, sorted"""
+    return sorted(path for path in directory.iterdir() if is_result_file(path))
+
+
+def is_phase_space(page: Page) -> bool:
+    """Whether the page is a phase-space dump (SHIELD-HIT12A's MCPL scoring): a list of particles, not values for
+    bins. yaptide can neither show nor download these, so they are left out of the merge
+    """
+    return getattr(page, "dettyp", None) == SHDetType.mcpl
 
 
 def read_estimator(file: str) -> Estimator:
-    """Reads a result file; raises ResultFileError when it is gone or cannot be read, when a SHIELD-HIT12A file has no
-    pages, or when one of its pages holds other than the bins its estimator declares (the UI gets values for every bin
-    declared)
+    """Reads a result file of any format pymchelper reads, without its phase-space pages; raises ResultFileError when
+    the file is gone or cannot be read, when it has no pages, or when one of its pages holds other than the bins its
+    estimator declares (the UI gets values for every bin declared)
     """
     try:
-        estimator = read_whole(file)
+        estimator = fromfile(file)
     except Exception as err:  # skipcq: PYL-W0703
         # gone, or cut short: pymchelper then fails in many ways, by where the file ends
         raise ResultFileError(file, err) from err
     if estimator is None:
         raise ResultFileError(file, "pymchelper cannot read it")
-    if file.endswith(".bdo"):
-        if not estimator.pages:
-            raise ResultFileError(file, "no pages")
-        for page in estimator.pages:
-            axes = (estimator.x.n, estimator.y.n, estimator.z.n, page.diff_axis1.n, page.diff_axis2.n)
-            # a page whose data block is missing has no values
-            size = 0 if page.data_raw is None else page.data_raw.size
-            if page.dettyp != SHDetType.mcpl and size != math.prod(axes):
-                raise ResultFileError(file, f"{size} values for {axes} bins")
+    if not estimator.pages:
+        raise ResultFileError(file, "no pages")
+    dumps = [page for page in estimator.pages if is_phase_space(page)]
+    if dumps:
+        logging.info("Leaving out %d phase-space pages of %s", len(dumps), file)
+        estimator.pages = [page for page in estimator.pages if not is_phase_space(page)]
+    for page in estimator.pages:
+        axes = (estimator.x.n, estimator.y.n, estimator.z.n, page.diff_axis1.n, page.diff_axis2.n)
+        # a page whose data block is missing has no values
+        size = 0 if page.data_raw is None else page.data_raw.size
+        if size != math.prod(axes):
+            raise ResultFileError(file, f"{size} values for {axes} bins")
     return estimator
 
 
@@ -103,38 +105,40 @@ def aggregation(page: Page) -> AggregationType:
     return getattr(page, "page_normalized", AggregationType.AveragingCumulative)
 
 
+# pymchelper's aggregators of the pages that are not averaged (as its fromfilelist picks them)
+AGGREGATORS = {
+    AggregationType.NoAggregation: NoAggregator,
+    AggregationType.Sum: SumAggregator,
+    AggregationType.Concatenation: ConcatenatingAggregator,
+}
+
+
 def is_averaged(page: Page) -> bool:
     """Whether the page's values are the mean over the tasks, weighted by primaries"""
-    return aggregation(page) not in (
-        AggregationType.NoAggregation,
-        AggregationType.Sum,
-        AggregationType.Concatenation,
-    )
+    return aggregation(page) not in AGGREGATORS
 
 
-def add_estimator(result: Estimator, estimator: Estimator) -> None:
-    """Adds a task's estimator to the sum of the tasks before it. A function of its own, so that nothing refers to the
-    task's arrays once it returns
+def add_estimator(result: Estimator, estimator: Estimator, aggregators: List[Optional[Aggregator]]) -> None:
+    """Adds a task's estimator to the tasks before it: averaged pages to their sum weighted by primaries (in result),
+    the other pages to their pymchelper aggregator. A function of its own, so that nothing refers to the task's arrays
+    once it returns
     """
-    for page, other in zip(result.pages, estimator.pages):
-        if is_averaged(page):
-            # in place where the reader allows it: the file's values are not needed afterwards, so no third array
-            # of the page's size
-            if other.data_raw.flags.writeable:
-                other.data_raw *= estimator.number_of_primaries
-                page.data_raw += other.data_raw
-            else:
-                page.data_raw += other.data_raw * estimator.number_of_primaries
-        elif aggregation(page) == AggregationType.Sum:
+    for page, other, aggregator in zip(result.pages, estimator.pages, aggregators):
+        if aggregator is not None:
+            aggregator.update(other.data_raw)
+        # in place where the reader allows it: the file's values are not needed afterwards, so no third array of the
+        # page's size
+        elif other.data_raw.flags.writeable:
+            other.data_raw *= estimator.number_of_primaries
             page.data_raw += other.data_raw
-        elif aggregation(page) == AggregationType.Concatenation:
-            page.data_raw = np.concatenate((page.data_raw, other.data_raw))
+        else:
+            page.data_raw += other.data_raw * estimator.number_of_primaries
     result.number_of_primaries += estimator.number_of_primaries
 
 
-def add_file(result: Estimator, file: str, first_file: str) -> None:
-    """Reads a task's file and adds it to the sum of the files before it, which starts with first_file. A function of
-    its own, so that the file's arrays can go before the next one is read
+def add_file(result: Estimator, aggregators: List[Optional[Aggregator]], file: str, first_file: str) -> None:
+    """Reads a task's file and adds it to the files before it, which start with first_file. A function of its own, so
+    that the file's arrays can go before the next one is read
     """
     estimator = read_estimator(file)
     # a file cut short between pages reads whole, with fewer pages: the shorter one is named
@@ -142,26 +146,36 @@ def add_file(result: Estimator, file: str, first_file: str) -> None:
         counts = {first_file: len(result.pages), file: len(estimator.pages)}
         short = min(counts, key=counts.get)
         raise ResultFileError(short, f"pages of the task files differ: {counts}")
-    add_estimator(result, estimator)
+    add_estimator(result, estimator, aggregators)
 
 
 def merge_estimator_files(files: List[str]) -> Optional[Estimator]:
-    """Merges one estimator's task files, reading one file at a time: each page aggregated by its normalisation,
-    averages weighted by primaries, as pymchelper's fromfilelist does. None when the estimator has no pages.
+    """Merges one estimator's task files, reading one file at a time: each page aggregated by its normalisation as
+    pymchelper's fromfilelist does, averages weighted by primaries. None when the estimator has no pages but
+    phase-space dumps.
 
-    Mean only: pymchelper's WeightedStatsAggregator also keeps a variance of every bin, which the pages do not hold.
+    Mean only: pymchelper's WeightedStatsAggregator also keeps a variance of every bin, which the pages do not hold,
+    at the cost of another array of the page's size and its temporaries.
     """
     result = read_estimator(files[0])
     if not result.pages:
         return None
+    aggregators: List[Optional[Aggregator]] = []
     for page in result.pages:
         if is_averaged(page):
             page.data_raw = page.data_raw * result.number_of_primaries
+            aggregators.append(None)
+        else:
+            aggregator = AGGREGATORS[aggregation(page)]()
+            aggregator.update(page.data_raw)
+            aggregators.append(aggregator)
     for file in files[1:]:
-        add_file(result, file, files[0])
+        add_file(result, aggregators, file, files[0])
         collect_garbage()
-    for page in result.pages:
-        if is_averaged(page):
+    for page, aggregator in zip(result.pages, aggregators):
+        if aggregator is not None:
+            page.data_raw = aggregator.data
+        else:
             page.data_raw /= result.number_of_primaries
     result.file_counter = len(files)
     return result
