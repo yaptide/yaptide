@@ -56,7 +56,8 @@ class ResultFileError(ValueError):
 
 def is_result_file(path: Path) -> bool:
     """Whether a file of a task's directory is a result file: SHIELD-HIT12A's *.bdo or FLUKA's *_fort.*. The
-    simulators name these files themselves; what format a file is in is left to pymchelper
+    simulators name these files themselves (SHIELD-HIT12A always with a lowercase .bdo, the only name pymchelper reads
+    as SHIELD-HIT12A's); what format a file is in is left to pymchelper
     """
     return path.is_file() and (path.suffix == ".bdo" or "_fort." in path.name)
 

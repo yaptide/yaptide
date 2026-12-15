@@ -11,6 +11,7 @@ from pathlib import Path
 
 import numpy as np
 import pytest
+from pymchelper.input_output import fromfilelist
 
 from yaptide.batch import result_format, results_merger
 from yaptide.celery import tasks
@@ -19,6 +20,10 @@ from yaptide.utils.sim_utils import merge_simulation_outputs
 
 BDO_DIR = Path(__file__).resolve().parent / "res" / "bdo"
 TASK_DIRS = [BDO_DIR / "task_1", BDO_DIR / "task_2"]
+# FLUKA's USRBIN output of yaptide/fake/rfluka (a real run of 20 primaries); task_2's has 60 primaries and 3 times the
+# values
+FLUKA_DIR = Path(__file__).resolve().parent / "res" / "fluka"
+FLUKA_TASK_DIRS = [FLUKA_DIR / "task_1", FLUKA_DIR / "task_2"]
 
 
 def page_files(page_dir: Path) -> dict:
@@ -339,3 +344,42 @@ def test_pages_not_averaged_use_pymchelper_aggregators(monkeypatch, aggregation:
     merged = results_merger.merge_estimator_files(files)
 
     np.testing.assert_array_equal(merged.pages[0].data_raw, combine(first, second))
+
+
+def test_fluka_tasks_are_averaged_by_primaries():
+    """FLUKA's files of each scoring unit are merged across the tasks, weighted by primaries as pymchelper does"""
+    estimators = merge_simulation_outputs(FLUKA_TASK_DIRS)
+
+    assert [estimator["name"] for estimator in estimators] == ["21", "22"]
+    for estimator in estimators:
+        first, second = (
+            results_merger.read_estimator(str(next(task_dir.glob(f"*_fort.{estimator['name']}"))))
+            for task_dir in FLUKA_TASK_DIRS
+        )
+        assert (first.number_of_primaries, second.number_of_primaries) == (20, 60)
+        expected = fromfilelist([str(next(d.glob(f"*_fort.{estimator['name']}"))) for d in FLUKA_TASK_DIRS])
+        (page,) = estimator["pages"]
+        values = np.ravel(page["data"]["values"])
+        np.testing.assert_allclose(values, np.ravel(expected.pages[0].data_raw), rtol=1e-6)
+        # (20 x + 60 * 3 x) / 80
+        np.testing.assert_allclose(values, 2.5 * np.ravel(first.pages[0].data_raw), rtol=1e-6)
+
+
+@pytest.mark.parametrize("unit", ["21", "22"])
+def test_a_fluka_file_cut_short_is_never_merged_as_whole(tmp_path: Path, unit: str):
+    """A FLUKA file cut short anywhere is named, or all its values were there"""
+    whole, task = (next(task_dir.glob(f"*_fort.{unit}")) for task_dir in FLUKA_TASK_DIRS)
+    expected = results_merger.merge_estimator_files([str(whole), str(task)]).pages[0].data_raw
+    body = task.read_bytes()
+    short = tmp_path / task.name
+    cut_short = 0
+    for size in range(len(body)):
+        short.write_bytes(body[:size])
+        try:
+            merged = results_merger.merge_estimator_files([str(whole), str(short)])
+        except results_merger.ResultFileError as error:
+            assert error.file == str(short)
+            cut_short += 1
+        else:
+            np.testing.assert_array_equal(merged.pages[0].data_raw, expected)
+    assert cut_short
