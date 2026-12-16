@@ -8,7 +8,7 @@ from typing import Optional
 from pymchelper.estimator import Estimator
 from pymchelper.writers.json import JsonWriter
 from pymchelper.flair.Input import Card
-from converter.api import get_parser_from_str, run_parser
+from converter.api import REQUIRED_INPUT_FILES, get_parser_from_str, run_parser
 from yaptide.utils.enums import InputType, SimulationType
 
 NSTAT_MATCH = r"NSTAT\s*\d*\s*\d*"
@@ -50,6 +50,14 @@ def get_json_type(payload_dict: dict) -> InputType:
     return InputType.EDITOR
 
 
+def get_simulation_type(payload_dict: dict) -> Optional[SimulationType]:
+    """Returns the simulator given by sim_type in the payload, or None if sim_type is unknown."""
+    try:
+        return SimulationType(payload_dict.get("sim_type"))
+    except ValueError:
+        return None
+
+
 def get_simulator_type_and_particle_source_input_file(
     payload_dict: dict,
 ) -> tuple[Optional[SimulationType], Optional[str]]:
@@ -70,9 +78,8 @@ def get_simulator_type_and_particle_source_input_file(
         logging.warning("Received payload doesn't have the input_files dictionary.")
         return None, None
 
-    try:
-        simulation_type = SimulationType(payload_dict.get("sim_type"))
-    except ValueError:
+    simulation_type = get_simulation_type(payload_dict)
+    if simulation_type is None:
         logging.warning("Unknown simulator type in the received payload: %s", payload_dict.get("sim_type"))
         return None, None
 
@@ -87,23 +94,29 @@ def get_simulator_type_and_particle_source_input_file(
     return simulation_type, file_name
 
 
-def missing_particle_source_input_file(payload_dict: dict) -> Optional[str]:
+def input_files_error(payload_dict: dict, input_type: str) -> Optional[str]:
     """
-    Returns the name of the file with primary particles that the simulator requires
-    when the payload uses input files and this file is missing, otherwise None.
+    Returns the reason why a run from input files can't start, or None if it can.
+    Runs from the editor are not checked.
+
+    Args:
+        payload_dict: A dictionary containing the payload received from a request.
+        input_type: The input type returned by `determine_input_type` for this payload.
     """
-    if get_json_type(payload_dict) != InputType.FILES:
+    if input_type != InputType.FILES.value:
         return None
 
-    try:
-        simulation_type = SimulationType(payload_dict.get("sim_type"))
-    except ValueError:
-        return None
+    simulation_type = get_simulation_type(payload_dict)
+    # the backend runs from input files only the simulators whose primaries it can split between tasks
+    if simulation_type not in PARTICLE_SOURCE_INPUT_FILES:
+        return "SHIELD-HIT12A and FLUKA are the only simulators that can run from input files"
 
-    file_name = PARTICLE_SOURCE_INPUT_FILES.get(simulation_type)
-    if file_name is None or file_name in (payload_dict.get("input_files") or {}):
-        return None
-    return file_name
+    input_files = payload_dict.get("input_files") or {}
+    required_files = REQUIRED_INPUT_FILES[simulation_type.value]
+    missing_files = [file_name for file_name in required_files if file_name not in input_files]
+    if missing_files:
+        return f"Missing {', '.join(missing_files)} in input files"
+    return None
 
 
 def get_total_number_of_primaries(payload_dict: dict) -> Optional[int]:

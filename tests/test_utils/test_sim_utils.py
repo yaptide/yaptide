@@ -12,7 +12,7 @@ from yaptide.utils.sim_utils import (
     adjust_primaries_in_files_dict,
     get_simulator_type_and_particle_source_input_file,
     get_total_number_of_primaries,
-    missing_particle_source_input_file,
+    input_files_error,
     write_simulation_input_files,
 )
 
@@ -101,19 +101,34 @@ def test_shieldhit_primaries_with_files_of_other_simulators():
     assert files_dict["fl_sim.inp"] == FLUKA_FILES["fl_sim.inp"]
 
 
+UNSUPPORTED_SIMULATOR = "SHIELD-HIT12A and FLUKA are the only simulators that can run from input files"
+
+
 @pytest.mark.parametrize(
-    "payload, expected",
+    "payload, input_type, expected",
     [
-        param(files_payload("fluka", {**SHIELDHIT_FILES, **FLUKA_COPY}), "fl_sim.inp", id="fluka"),
-        param(files_payload("shieldhit", FLUKA_FILES), "beam.dat", id="shieldhit"),
-        param(files_payload("fluka", {**SHIELDHIT_FILES, **FLUKA_FILES}), None, id="present"),
-        param(files_payload("topas", {}), None, id="simulator without a primaries file"),
-        param({"sim_type": "fluka", "input_type": "editor", "input_json": {}}, None, id="editor"),
+        param(
+            files_payload("fluka", {**SHIELDHIT_FILES, **FLUKA_COPY}),
+            "FILES",
+            "Missing fl_sim.inp in input files",
+            id="fluka without fl_sim.inp",
+        ),
+        param(
+            files_payload("shieldhit", {**FLUKA_FILES, "geo.dat": "geo"}),
+            "FILES",
+            "Missing beam.dat, mat.dat, detect.dat in input files",
+            id="shieldhit without several files",
+        ),
+        param(files_payload("fluka", {**SHIELDHIT_FILES, **FLUKA_FILES}), "FILES", None, id="fluka complete"),
+        param(files_payload("shieldhit", {**FLUKA_FILES, **SHIELDHIT_FILES}), "FILES", None, id="shieldhit complete"),
+        param(files_payload("topas", FLUKA_FILES), "FILES", UNSUPPORTED_SIMULATOR, id="topas"),
+        param(files_payload("Fluka", FLUKA_FILES), "FILES", UNSUPPORTED_SIMULATOR, id="unknown sim_type"),
+        param({"sim_type": "fluka", "input_type": "editor", "input_json": {}}, "EDITOR", None, id="editor"),
     ],
 )
-def test_missing_particle_source_input_file(payload: dict, expected):
-    """The required file with primaries is reported only for runs from input files."""
-    assert missing_particle_source_input_file(payload) == expected
+def test_input_files_error(payload: dict, input_type: str, expected):
+    """A run from input files needs a supported simulator and all its required files."""
+    assert input_files_error(payload_dict=payload, input_type=input_type) == expected
 
 
 @pytest.fixture
