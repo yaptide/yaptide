@@ -21,7 +21,13 @@ from pathlib import Path
 from typing import Callable, List, Optional, Tuple
 
 import numpy as np
-from pymchelper.averaging import Aggregator, ConcatenatingAggregator, NoAggregator, SumAggregator
+from pymchelper.averaging import (
+    Aggregator,
+    ConcatenatingAggregator,
+    NoAggregator,
+    SumAggregator,
+    WeightedStatsAggregator,
+)
 from pymchelper.estimator import Estimator
 from pymchelper.input_output import AggregationType, fromfile, group_input_files
 from pymchelper.page import Page
@@ -106,38 +112,30 @@ def aggregation(page: Page) -> AggregationType:
     return getattr(page, "page_normalized", AggregationType.AveragingCumulative)
 
 
-# pymchelper's aggregators of the pages that are not averaged (as its fromfilelist picks them)
+# pymchelper's aggregator of each kind of page, as its fromfilelist picks them; any other kind is averaged
 AGGREGATORS = {
     AggregationType.NoAggregation: NoAggregator,
     AggregationType.Sum: SumAggregator,
+    AggregationType.AveragingCumulative: WeightedStatsAggregator,
+    AggregationType.AveragingPerPrimary: WeightedStatsAggregator,
     AggregationType.Concatenation: ConcatenatingAggregator,
 }
 
 
-def is_averaged(page: Page) -> bool:
-    """Whether the page's values are the mean over the tasks, weighted by primaries"""
-    return aggregation(page) not in AGGREGATORS
+def page_aggregator(page: Page) -> Aggregator:
+    """A new pymchelper aggregator for the page: averaged pages get the mean weighted by primaries and its variance"""
+    return AGGREGATORS.get(aggregation(page), WeightedStatsAggregator)()
 
 
-def add_estimator(result: Estimator, estimator: Estimator, aggregators: List[Optional[Aggregator]]) -> None:
-    """Adds a task's estimator to the tasks before it: averaged pages to their sum weighted by primaries (in result),
-    the other pages to their pymchelper aggregator. A function of its own, so that nothing refers to the task's arrays
-    once it returns
+def add_estimator(estimator: Estimator, aggregators: List[Aggregator]) -> None:
+    """Adds a task's pages to their aggregators, weighted by the task's primaries. A function of its own, so that
+    nothing refers to the task's arrays once it returns
     """
-    for page, other, aggregator in zip(result.pages, estimator.pages, aggregators):
-        if aggregator is not None:
-            aggregator.update(other.data_raw)
-        # in place where the reader allows it: the file's values are not needed afterwards, so no third array of the
-        # page's size
-        elif other.data_raw.flags.writeable:
-            other.data_raw *= estimator.number_of_primaries
-            page.data_raw += other.data_raw
-        else:
-            page.data_raw += other.data_raw * estimator.number_of_primaries
-    result.number_of_primaries += estimator.number_of_primaries
+    for page, aggregator in zip(estimator.pages, aggregators, strict=True):
+        aggregator.update(value=page.data_raw, weight=estimator.number_of_primaries)
 
 
-def add_file(result: Estimator, aggregators: List[Optional[Aggregator]], file: str, first_file: str) -> None:
+def add_file(result: Estimator, aggregators: List[Aggregator], file: str, first_file: str) -> None:
     """Reads a task's file and adds it to the files before it, which start with first_file. A function of its own, so
     that the file's arrays can go before the next one is read
     """
@@ -147,38 +145,44 @@ def add_file(result: Estimator, aggregators: List[Optional[Aggregator]], file: s
         counts = {first_file: len(result.pages), file: len(estimator.pages)}
         short = min(counts, key=counts.get)
         raise ResultFileError(short, f"pages of the task files differ: {counts}")
-    add_estimator(result, estimator, aggregators)
+    add_estimator(estimator, aggregators)
+    result.number_of_primaries += estimator.number_of_primaries
 
 
-def merge_estimator_files(files: List[str]) -> Optional[Estimator]:
-    """Merges one estimator's task files, reading one file at a time: each page aggregated by its normalisation as
-    pymchelper's fromfilelist does, averages weighted by primaries. None when the estimator has no pages but
-    phase-space dumps.
-
-    Mean only: pymchelper's WeightedStatsAggregator also keeps a variance of every bin, which the pages do not hold,
-    at the cost of another array of the page's size and its temporaries.
+def aggregate_files(files: List[str]) -> Optional[Tuple[Estimator, List[Aggregator]]]:
+    """Reads one estimator's task files one at a time into a pymchelper aggregator per page, as pymchelper's
+    fromfilelist does: the first file's estimator (its pages without values, its primaries those of all the files) and
+    the aggregators. None when the estimator has no pages but phase-space dumps.
     """
     result = read_estimator(files[0])
     if not result.pages:
         return None
-    aggregators: List[Optional[Aggregator]] = []
+    aggregators = [page_aggregator(page) for page in result.pages]
+    add_estimator(result, aggregators)
+    # the aggregators hold what they need of the first file's values
     for page in result.pages:
-        if is_averaged(page):
-            page.data_raw = page.data_raw * result.number_of_primaries
-            aggregators.append(None)
-        else:
-            aggregator = AGGREGATORS[aggregation(page)]()
-            aggregator.update(page.data_raw)
-            aggregators.append(aggregator)
+        page.data_raw = None
     for file in files[1:]:
         add_file(result, aggregators, file, files[0])
         collect_garbage()
-    for page, aggregator in zip(result.pages, aggregators):
-        if aggregator is not None:
-            page.data_raw = aggregator.data
-        else:
-            page.data_raw /= result.number_of_primaries
     result.file_counter = len(files)
+    return result, aggregators
+
+
+def merge_estimator_files(files: List[str]) -> Optional[Estimator]:
+    """Merges one estimator's task files, reading one file at a time: each page aggregated by its normalisation with
+    pymchelper's aggregators, averages weighted by primaries. None when the estimator has no pages but phase-space
+    dumps.
+
+    The pages hold the merged values only: the variance of averaged pages is computed (WeightedStatsAggregator), but
+    not stored yet (yaptide/yaptide#1729).
+    """
+    aggregated = aggregate_files(files)
+    if aggregated is None:
+        return None
+    result, aggregators = aggregated
+    for page, aggregator in zip(result.pages, aggregators, strict=True):
+        page.data_raw = aggregator.data
     return result
 
 

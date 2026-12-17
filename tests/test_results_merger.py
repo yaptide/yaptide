@@ -388,3 +388,31 @@ def test_a_fluka_file_cut_short_is_never_merged_as_whole(tmp_path: Path, unit: s
         else:
             np.testing.assert_array_equal(merged.pages[0].data_raw, expected)
     assert cut_short
+
+
+@pytest.mark.parametrize(
+    "files",
+    [
+        [str(path) for task_dir in TASK_DIRS + TASK_DIRS[:1] for path in sorted(task_dir.glob("z_profile_*.bdo"))],
+        [str(fluka_file(task_dir, "21")) for task_dir in FLUKA_TASK_DIRS + FLUKA_TASK_DIRS[:1]],
+    ],
+    ids=["shieldhit", "fluka"],
+)
+def test_averaged_pages_keep_their_spread(files: list):
+    """The spread of averaged pages, for the error stored later (#1729): the weighted sample standard deviation of
+    the tasks' values, weighted by their primaries
+    """
+    tasks_read = [results_merger.read_estimator(file) for file in files]
+    values = np.array([np.ravel(estimator.pages[0].data_raw) for estimator in tasks_read])
+    weights = np.array([float(estimator.number_of_primaries) for estimator in tasks_read])
+    assert len(set(weights)) > 1
+
+    result, aggregators = results_merger.aggregate_files(files)
+
+    mean = np.average(values, axis=0, weights=weights)
+    spread = (weights[:, None] * (values - mean) ** 2).sum(axis=0)
+    variance = spread / (weights.sum() - (weights**2).sum() / weights.sum())
+    assert result.number_of_primaries == weights.sum()
+    np.testing.assert_allclose(np.ravel(aggregators[0].data), mean, rtol=1e-12)
+    np.testing.assert_allclose(np.ravel(aggregators[0].stddev), np.sqrt(variance), rtol=1e-9, atol=1e-300)
+    assert np.ravel(aggregators[0].stddev).any()
