@@ -186,6 +186,7 @@ def run_single_simulation_for_shieldhit(
         simulated_primaries, requested_primaries = read_file_offline(task_monitor.path_to_monitor)
 
     # both simulation execution and monitoring process are finished now, the result files are complete
+    results_merger.prepare_result_files(Path(tmp_work_dir))
     output_files = results_merger.result_files(Path(tmp_work_dir))
     if not output_files:
         logging.error("No result files (*.bdo) found in %s", tmp_work_dir)

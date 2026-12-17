@@ -301,6 +301,42 @@ def test_result_files(tmp_path: Path):
     assert [path.name for path in results_merger.result_files(tmp_path)] == ["dose_0001.bdo", "run001_fort.21"]
 
 
+def test_a_bdo_in_upper_case_is_merged(tmp_path: Path):
+    """A task's file named .BDO (any case), as an uploaded detect.dat may name it, is merged as its .bdo would be"""
+    renamed = []
+    for task_dir in TASK_DIRS:
+        copy = shutil.copytree(task_dir, tmp_path / task_dir.name)
+        for number, path in enumerate(sorted(copy.glob("*.bdo"))):
+            path.rename(path.with_suffix(".BDO" if number % 2 else ".Bdo"))
+        results_merger.prepare_result_files(copy)
+        renamed.append(copy)
+
+    assert merge_simulation_outputs(renamed) == merge_simulation_outputs(TASK_DIRS)
+
+
+def test_a_bdo_beside_its_lower_case_name_stays(tmp_path: Path):
+    """dose.BDO beside dose.bdo: the .bdo is merged, the other is left as it is"""
+    (tmp_path / "dose.bdo").write_bytes(b"lower")
+    (tmp_path / "dose.BDO").write_bytes(b"upper")
+    if (tmp_path / "dose.bdo").read_bytes() == b"upper":
+        pytest.skip("file names are case-insensitive here")
+
+    results_merger.prepare_result_files(tmp_path)
+
+    assert (tmp_path / "dose.bdo").read_bytes() == b"lower"
+    assert [path.name for path in results_merger.result_files(tmp_path)] == ["dose.bdo"]
+
+
+def test_compressed_results_are_logged(tmp_path: Path, caplog: pytest.LogCaptureFixture):
+    """A .bdz (compressed results) is named in the log, and not merged"""
+    (tmp_path / "dose.bdz").write_bytes(b"compressed")
+
+    results_merger.prepare_result_files(tmp_path)
+
+    assert "dose.bdz" in caplog.text
+    assert not results_merger.result_files(tmp_path)
+
+
 def with_pages_as(monkeypatch, change):
     """Makes every file read have its pages changed by change(page)"""
     fromfile = results_merger.fromfile

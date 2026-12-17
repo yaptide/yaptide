@@ -62,10 +62,30 @@ class ResultFileError(ValueError):
 
 def is_result_file(path: Path) -> bool:
     """Whether a file of a task's directory is a result file: SHIELD-HIT12A's *.bdo or FLUKA's *_fort.*. The
-    simulators name these files themselves (SHIELD-HIT12A always with a lowercase .bdo, the only name pymchelper reads
-    as SHIELD-HIT12A's); what format a file is in is left to pymchelper
+    simulators name these files themselves (SHIELD-HIT12A by the file names of detect.dat; see prepare_result_files);
+    what format a file is in is left to pymchelper
     """
     return path.is_file() and (path.suffix == ".bdo" or "_fort." in path.name)
+
+
+def prepare_result_files(directory: Path) -> None:
+    """Readies a SHIELD-HIT12A task's result files for the merge. SHIELD-HIT12A names them as detect.dat says, and an
+    uploaded detect.dat may name a result file *.BDO (any case): it is renamed to *.bdo, the only name pymchelper reads
+    as SHIELD-HIT12A's. A file whose *.bdo is there already stays as it is, and is not merged. Compressed results
+    (*.bdz) cannot be read by pymchelper: they are logged, and not merged
+    """
+    for path in sorted(directory.iterdir()):
+        if not path.is_file():
+            continue
+        suffix = path.suffix.lower()
+        if suffix == ".bdo" and path.suffix != ".bdo":
+            target = path.with_suffix(".bdo")
+            if target.exists():
+                logging.warning("Not merging %s: %s is there already", path, target.name)
+            else:
+                path.rename(target)
+        elif suffix == ".bdz":
+            logging.warning("Not merging %s: pymchelper cannot read compressed results (.bdz)", path)
 
 
 def result_files(directory: Path) -> List[Path]:
