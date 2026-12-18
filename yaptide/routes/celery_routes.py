@@ -33,6 +33,7 @@ from yaptide.routes.utils.utils import (
 )
 from yaptide.routes.utils.tokens import encode_simulation_auth_token
 from yaptide.utils.enums import EntityState, PlatformType
+from yaptide.utils.sim_utils import input_files_error
 from yaptide.utils.helper_tasks import terminate_unfinished_tasks
 
 
@@ -57,6 +58,10 @@ class JobsDirect(Resource):
 
         if input_type is None:
             return error_validation_response()
+
+        error_message = input_files_error(payload_dict=payload_dict, input_type=input_type)
+        if error_message:
+            return yaptide_response(message=error_message, code=400)
 
         # ensure the ntasks value is in allowed range
         payload_dict["ntasks"] = get_clamped_ntasks_value(payload_dict=payload_dict, ntasks=payload_dict["ntasks"])
