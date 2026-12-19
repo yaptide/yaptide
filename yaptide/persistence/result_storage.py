@@ -5,6 +5,9 @@ Each page is a Zarr v3 array (yaptide/batch/result_format.py) under a prefix of 
 page is stored again (a revision), so a page being replaced is never half written for a reader: the database points
 at the new prefix only once all of its objects are in storage, and the old prefix is removed afterwards.
 
+The result files of direct simulation tasks pass to the merges through the storage too (WORK_PREFIX), so a merge
+may run on another machine than the tasks.
+
 A bucket is required: RESULTS_S3_BUCKET, RESULTS_S3_ENDPOINT, RESULTS_S3_ACCESS_KEY and RESULTS_S3_SECRET_KEY.
 """
 
@@ -12,8 +15,11 @@ import base64
 import hashlib
 import logging
 import os
+import re
 import secrets
+import shutil
 from functools import lru_cache
+from pathlib import Path
 
 import boto3
 from botocore.config import Config
@@ -188,6 +194,78 @@ def delete_pages(prefixes: list[str]) -> None:
             logging.exception("Removing the stored page %s failed", prefix)
 
 
-def delete_simulation(sim_id: int) -> None:
-    """Removes the stored result pages of a deleted simulation, in batches; slow for a large one"""
-    _delete_listed(_patient(), f"{PAGE_PREFIX}{sim_id}/")
+# result files of direct simulation tasks on their way to the merges, removed after the final merge
+WORK_PREFIX = "work/"
+# what tasks leave, of no use once their simulation is gone: the engine's look for orphans removes these; never the
+# result pages (PAGE_PREFIX), only a delete of their simulation removes them
+EPHEMERAL_PREFIXES = (WORK_PREFIX,)
+
+
+def delete_simulation(sim_id: int, pages: bool = True) -> None:
+    """Removes the stored objects of a deleted simulation, its result pages too only when pages is set, in batches;
+    slow for a large one
+    """
+    for prefix in (PAGE_PREFIX, *EPHEMERAL_PREFIXES) if pages else EPHEMERAL_PREFIXES:
+        _delete_listed(_patient(), f"{prefix}{sim_id}/")
+
+
+def stored_simulations() -> set[int]:
+    """Ids of the simulations with objects under EPHEMERAL_PREFIXES, from the directories' names (a request per 1000
+    of them)
+    """
+    ids = set()
+    for prefix in EPHEMERAL_PREFIXES:
+        listings = _internal().get_paginator("list_objects_v2").paginate(Bucket=bucket(), Prefix=prefix, Delimiter="/")
+        for listing in listings:
+            for directory in listing.get("CommonPrefixes", []):
+                # anything else there is no simulation's
+                match = re.fullmatch(re.escape(prefix) + r"(\d{1,10})/", directory["Prefix"])
+                if match:
+                    ids.add(int(match.group(1)))
+    return ids
+
+
+# objects left under WORK_PREFIX (a crash, a failed delete) expire after this long; direct tasks run at most 10 hours
+WORK_EXPIRY_DAYS = 2
+
+
+def expire_objects() -> None:
+    """Has the storage itself remove what is left under WORK_PREFIX, as a backstop to the engine's deletes; sets
+    every lifecycle rule of the bucket at once (a call replaces them all), so repeating it changes nothing
+    """
+    rules = [
+        {"ID": "work", "Filter": {"Prefix": WORK_PREFIX}, "Expiration": {"Days": WORK_EXPIRY_DAYS}, "Status": "Enabled"}
+    ]
+    _internal().put_bucket_lifecycle_configuration(Bucket=bucket(), LifecycleConfiguration={"Rules": rules})
+
+
+def work_prefix(sim_id: int) -> str:
+    """Where the tasks of a simulation put their result files for the merges"""
+    return f"{WORK_PREFIX}{sim_id}/"
+
+
+def work_key(sim_id: int, task_id: int) -> str:
+    """A task's result files, one archive"""
+    return f"{work_prefix(sim_id)}task_{task_id}.tar.gz"
+
+
+def put_file(key: str, path: Path) -> None:
+    """Stores the file under the key, replacing the object at once (readers get the old or the new one, never a
+    part), and removes the file
+    """
+    _internal().upload_file(str(path), bucket(), key)
+    path.unlink()
+
+
+def get_file(key: str, path: Path) -> None:
+    """Writes the object to the file; a missing object raises"""
+    # one request, so the object cannot be replaced half way through (a download in parts could mix two)
+    body = _internal().get_object(Bucket=bucket(), Key=key)["Body"]
+    with open(path, "wb") as file:
+        shutil.copyfileobj(body, file)
+
+
+def delete_objects(prefix: str) -> None:
+    """Removes the objects whose keys start with the prefix (a whole directory or one object)"""
+    # fast-failing: a cancelled task waits for it
+    _delete_listed(_internal(), prefix)

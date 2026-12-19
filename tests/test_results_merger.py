@@ -1,4 +1,4 @@
-"""Merging result files into pages, one estimator at a time, and the Celery task that merges the tasks' files"""
+"""Merging result files into pages, one estimator at a time, and the engine's merge of the tasks' files"""
 
 import gc
 import json
@@ -6,6 +6,8 @@ import os
 import shutil
 import subprocess
 import sys
+import tarfile
+import time
 import weakref
 from pathlib import Path
 
@@ -14,8 +16,8 @@ import pytest
 from pymchelper.input_output import fromfilelist
 
 from yaptide.batch import result_format, results_merger
-from yaptide.celery import tasks
-from yaptide.utils.enums import EntityState
+from yaptide.engine import simulation
+from yaptide.persistence import result_storage
 from yaptide.utils.sim_utils import merge_simulation_outputs
 
 BDO_DIR = Path(__file__).resolve().parent / "res" / "bdo"
@@ -189,107 +191,88 @@ def test_a_file_gone_is_named(tmp_path: Path):
         results_merger.merge_estimator_files([str(tmp_path / "gone_0001.bdo")])
 
 
-@pytest.fixture
-def merge_task(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    """Runs the merge task on copies of the tasks' directories; what it sent to the backend, the results of the tasks"""
-    sent = {"states": [], "estimators": None, "logfiles": None}
-    monkeypatch.setattr(tasks, "post_update", lambda update: sent["states"].append(update["job_state"]))
-
-    def send_results(simulation_id, update_key, estimators):
-        """Notes the estimators"""
-        sent["estimators"] = estimators
-        return True
-
-    def send_logfiles(simulation_id, update_key, logfiles):
-        """Notes the logfiles"""
-        sent["logfiles"] = logfiles
-        return True
-
-    monkeypatch.setattr(tasks, "send_simulation_results", send_results)
-    monkeypatch.setattr(tasks, "send_simulation_logfiles", send_logfiles)
-
-    def run(*kinds, keep=False):
-        """Merges the results of tasks: a directory to copy, None for a task that failed"""
-        results = []
-        for number, kind in enumerate(kinds):
-            result = {"simulation_id": 1, "update_key": "key"}
-            if kind is None:
-                result["logfiles"] = {f"shieldhit_{number:04d}.log": "failed"}
-            else:
-                output_dir = shutil.copytree(kind, tmp_path / f"{tasks.WORK_DIR_PREFIX}{number}")
-                result.update(output_dir=str(output_dir), keep_output_dir=keep)
-            results.append(result)
-        return sent, results
-
-    return run
+def store_task_results(task_dirs: list, tmp_path: Path, simulation_id: int = 1) -> list[str]:
+    """Puts the result files of the tasks into storage as the engine's tasks do: one archive each"""
+    keys = []
+    for task_id, task_dir in enumerate(task_dirs):
+        work_dir = shutil.copytree(task_dir, tmp_path / f"{simulation.WORK_DIR_PREFIX}{task_id}")
+        key = result_storage.work_key(simulation_id, task_id)
+        result_storage.put_file(key, simulation.pack_results(work_dir))
+        keys.append(key)
+    return keys
 
 
-@pytest.mark.parametrize("order", [(0, None, 1), (None, 0, 1), (0, 1, None)])
-def test_a_failed_task_does_not_change_the_weights(merge_task, order: tuple):
-    """The tasks merged are weighted by their primaries, wherever in the list a failed one is"""
-    sent, results = merge_task(*(None if task is None else TASK_DIRS[task] for task in order))
-
-    tasks.merge_results(results)
-
-    assert sent["states"] == [EntityState.MERGING_RUNNING.value]
-    assert len(sent["logfiles"]) == 1
-    assert sent["estimators"] == merge_simulation_outputs(TASK_DIRS)
-    assert not any(Path(result["output_dir"]).exists() for result in results if "output_dir" in result)
+def stored_values(estimators: list[dict]) -> dict:
+    """The values of every page the estimators point at in storage: (estimator, page number) -> values"""
+    values = {}
+    for estimator in estimators:
+        for page in estimator["pages"]:
+            files = result_storage.get_page_files(page["stored"]["key"])
+            values[(estimator["name"], page["metadata"]["page_number"])] = np.asarray(result_format.read_page(files)[1])
+    return values
 
 
-def test_a_simulation_without_results_fails(merge_task):
-    """Every task failed: the simulation does not stay merging"""
-    sent, results = merge_task(None, None)
+@pytest.mark.parametrize("task_dirs", [TASK_DIRS, FLUKA_TASK_DIRS], ids=["shieldhit", "fluka"])
+def test_engine_merge_puts_pages_into_storage_as_they_are_merged(tmp_path: Path, task_dirs: list):
+    """The merge of a direct simulation reads the tasks' archives from storage and stores each page under one
+    revision as it goes; the estimators point at the pages, which hold the merged values
+    """
+    keys = store_task_results(task_dirs, tmp_path, simulation_id=7)
+    writer = simulation.PageWriter(7)
 
-    tasks.merge_results(results)
+    estimators = simulation.merge_stored(keys, writer)
 
-    assert sent["states"] == [EntityState.MERGING_RUNNING.value, EntityState.FAILED.value]
-    assert sent["estimators"] is None and len(sent["logfiles"]) == 2
+    pages = [page for estimator in estimators for page in estimator["pages"]]
+    assert all(page["stored"]["format"] == result_format.FORMAT for page in pages)
+    assert {page["stored"]["key"] for page in pages} == set(writer.written)
+    assert all(f"/{writer.revision}/" in key and key.startswith("simulations/7/") for key in writer.written)
+    expected = merge_simulation_outputs(task_dirs)
+    stored = stored_values(estimators)
+    for estimator in expected:
+        for page in estimator["pages"]:
+            np.testing.assert_allclose(
+                stored[(estimator["name"], page["metadata"]["page_number"])].ravel(),
+                np.asarray(page["data"]["values"], dtype=np.float32).ravel(),
+            )
 
 
-@pytest.mark.parametrize("damage", ["cut short", "directory gone", "older worker"])
-def test_a_simulation_that_cannot_be_merged_fails(merge_task, damage: str):
-    """No results of only some of the tasks: the simulation fails, the directories are removed"""
-    sent, results = merge_task(*TASK_DIRS)
+@pytest.mark.parametrize("damage", ["cut short", "missing", "not a result file"])
+def test_engine_merge_of_damaged_task_results_fails(tmp_path: Path, damage: str):
+    """A merge without the whole results of every task raises: the engine then fails the simulation"""
+    keys = store_task_results(TASK_DIRS, tmp_path)
+    archive = tmp_path / "damaged.tar.gz"
     if damage == "cut short":
-        file = Path(results[1]["output_dir"]) / "peak_0002.bdo"
-        file.write_bytes(file.read_bytes()[:1000])
-    elif damage == "directory gone":
-        shutil.rmtree(results[1]["output_dir"])
+        result_storage.get_file(keys[1], archive)
+        archive.write_bytes(archive.read_bytes()[:1000])
+        result_storage.put_file(keys[1], archive)
+    elif damage == "missing":
+        result_storage.delete_objects(keys[1])
     else:
-        results.append({"estimators": [], "simulation_id": 1, "update_key": "key"})
-    output_dirs = [Path(result["output_dir"]) for result in results if "output_dir" in result]
+        (tmp_path / "evil.sh").write_text("echo")
+        with tarfile.open(archive, "w:gz") as tar:
+            tar.add(tmp_path / "evil.sh", arcname="evil.sh")
+        result_storage.put_file(keys[1], archive)
 
-    tasks.merge_results(results)
-
-    assert sent["states"] == [EntityState.MERGING_RUNNING.value, EntityState.FAILED.value]
-    assert sent["estimators"] is None
-    assert not any(output_dir.exists() for output_dir in output_dirs)
-
-
-def test_kept_directories_stay(merge_task):
-    """The directories of tasks run with keep_tmp_files"""
-    _, results = merge_task(*TASK_DIRS, keep=True)
-    tasks.merge_results(results)
-    assert all(Path(result["output_dir"]).is_dir() for result in results)
+    with pytest.raises(Exception):
+        simulation.merge_stored(keys, simulation.PageWriter(1))
 
 
 def test_stale_work_dirs_are_removed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     """Only the tasks' directories nobody wrote to for a week"""
-    monkeypatch.setattr(tasks, "get_tmp_dir", lambda: tmp_path)
-    old = tasks.time.time() - tasks.STALE_WORK_DIR_SECONDS - 60
+    monkeypatch.setattr(simulation, "get_tmp_dir", lambda: tmp_path)
+    old = time.time() - simulation.STALE_WORK_DIR_SECONDS - 60
     for name in ("stale", "writing", "other"):
-        prefix = "" if name == "other" else tasks.WORK_DIR_PREFIX
+        prefix = "" if name == "other" else simulation.WORK_DIR_PREFIX
         work_dir = tmp_path / f"{prefix}{name}"
         work_dir.mkdir()
         (work_dir / "shieldhit_0001.log").touch()
         for path in (work_dir / "shieldhit_0001.log", work_dir):
             os.utime(path, (old, old))
-    os.utime(tmp_path / f"{tasks.WORK_DIR_PREFIX}writing" / "shieldhit_0001.log")
+    os.utime(tmp_path / f"{simulation.WORK_DIR_PREFIX}writing" / "shieldhit_0001.log")
 
-    tasks.remove_stale_work_dirs()
+    simulation.remove_stale_work_dirs()
 
-    assert {path.name for path in tmp_path.iterdir()} == {f"{tasks.WORK_DIR_PREFIX}writing", "other"}
+    assert {path.name for path in tmp_path.iterdir()} == {f"{simulation.WORK_DIR_PREFIX}writing", "other"}
 
 
 def test_result_files(tmp_path: Path):

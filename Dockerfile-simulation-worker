@@ -5,9 +5,6 @@ ARG POETRY_VERSION=1.8.2
 # skipcq: DOK-DL3008
 RUN apt-get update && apt-get install -y --no-install-recommends gfortran && rm -rf /var/lib/apt/lists/*
 
-# set max celery task time to 10 hours
-ENV CELERYD_TIME_LIMIT=36000
-
 # set working directory
 WORKDIR /usr/local/app
 
