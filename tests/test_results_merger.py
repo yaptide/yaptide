@@ -13,6 +13,7 @@ from pathlib import Path
 
 import numpy as np
 import pytest
+import zstandard
 from pymchelper.input_output import fromfilelist
 
 from yaptide.batch import result_format, results_merger
@@ -240,7 +241,7 @@ def test_engine_merge_puts_pages_into_storage_as_they_are_merged(tmp_path: Path,
 def test_engine_merge_of_damaged_task_results_fails(tmp_path: Path, damage: str):
     """A merge without the whole results of every task raises: the engine then fails the simulation"""
     keys = store_task_results(TASK_DIRS, tmp_path)
-    archive = tmp_path / "damaged.tar.gz"
+    archive = tmp_path / "damaged.tar.zst"
     if damage == "cut short":
         result_storage.get_file(keys[1], archive)
         archive.write_bytes(archive.read_bytes()[:1000])
@@ -248,9 +249,12 @@ def test_engine_merge_of_damaged_task_results_fails(tmp_path: Path, damage: str)
     elif damage == "missing":
         result_storage.delete_objects(keys[1])
     else:
-        (tmp_path / "evil.sh").write_text("echo")
-        with tarfile.open(archive, "w:gz") as tar:
-            tar.add(tmp_path / "evil.sh", arcname="evil.sh")
+        evil = tmp_path / "evil"
+        evil.mkdir()
+        (evil / "evil.sh").write_text("echo")
+        with tarfile.open(evil / "evil.tar", "w") as tar:
+            tar.add(evil / "evil.sh", arcname="evil.sh")
+        archive.write_bytes(zstandard.ZstdCompressor().compress((evil / "evil.tar").read_bytes()))
         result_storage.put_file(keys[1], archive)
 
     with pytest.raises(Exception):

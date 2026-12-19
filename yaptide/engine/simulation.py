@@ -1,8 +1,8 @@
 """What the engine's Ray tasks run: one simulation task, and the merge of a simulation's results
 
 A task runs the simulator in a working directory of its own, hands its progress to a callback and puts its result
-files, packed into one archive, into object storage (result_storage.work_key). The merge fetches the archives one at a
-time and puts each merged page into storage as it goes (PageWriter); the database then points at the pages.
+files, packed into one zstd compressed archive, into object storage (result_storage.work_key). The merge fetches and
+unpacks the archives a few at a time and puts each merged page into storage as it goes (PageWriter); the database then points at the pages.
 """
 
 import logging
@@ -11,6 +11,7 @@ import tarfile
 import tempfile
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime
 from functools import lru_cache
@@ -18,6 +19,7 @@ from pathlib import Path
 from typing import Callable
 
 import numpy as np
+import zstandard
 
 from yaptide.application import create_app
 from yaptide.batch import result_format, results_merger
@@ -45,6 +47,10 @@ WORK_DIR_PREFIX = "yaptide_task_"
 STALE_WORK_DIR_SECONDS = 7 * 24 * 3600
 # result files in a task's archive: one per output of the simulation
 MAX_RESULT_FILES = 10_000
+# compression of a task's archive: low levels pack sparse results well and fast
+ARCHIVE_ZSTD_LEVEL = 3
+# task archives fetched and unpacked at once by a merge
+UNPACK_THREADS = 4
 
 
 @dataclass
@@ -188,12 +194,14 @@ def run_single_simulation_for_fluka(
 
 
 def pack_results(work_dir: Path) -> Path:
-    """Packs the result files into one archive in work_dir"""
-    archive = work_dir / "results.tar.gz"
-    # the fastest compression: it saves most where the results are sparse
-    with tarfile.open(archive, "w:gz", compresslevel=1) as tar:
-        for result_file in results_merger.result_files(work_dir):
-            tar.add(result_file, arcname=result_file.name)
+    """Packs the result files into one zstd compressed tar archive in work_dir"""
+    archive = work_dir / "results.tar.zst"
+    # zstd at a low level: small where the results are sparse, and it unpacks many times faster than gzip, which
+    # made unpacking the slowest step of a merge of many tasks
+    with open(archive, "wb") as raw, zstandard.ZstdCompressor(level=ARCHIVE_ZSTD_LEVEL).stream_writer(raw) as packed:
+        with tarfile.open(fileobj=packed, mode="w|") as tar:
+            for result_file in results_merger.result_files(work_dir):
+                tar.add(result_file, arcname=result_file.name)
     return archive
 
 
@@ -241,8 +249,12 @@ def remove_stale_work_dirs() -> None:
 
 def extract_results(archive: Path, task_dir: Path) -> None:
     """Unpacks a task's result files; anything but result files directly in the archive raises"""
+    plain = archive.with_suffix(".tar")
+    with open(archive, "rb") as packed, open(plain, "wb") as unpacked:
+        zstandard.ZstdDecompressor().copy_stream(packed, unpacked)
+    archive.unlink()
     members = []
-    with tarfile.open(archive, "r:gz") as tar:
+    with tarfile.open(plain, "r:") as tar:
         for member in tar:
             # the names results_merger.is_result_file takes
             is_result = member.name.endswith(".bdo") or "_fort." in member.name
@@ -252,6 +264,7 @@ def extract_results(archive: Path, task_dir: Path) -> None:
                 raise ValueError(f"{archive.name} holds too many files")
             members.append(member)
         tar.extractall(task_dir, members=members, filter="data")
+    plain.unlink()
 
 
 class PageWriter:
@@ -280,18 +293,20 @@ class PageWriter:
 def merge_stored(keys: list[str], writer: PageWriter) -> list[dict]:
     """Merges the result files the tasks stored under the keys; a missing one raises
 
-    The task archives are fetched and unpacked one at a time onto disk; the merge reads one file at a time and puts
-    every page into storage as it goes (writer), the estimators point at them.
+    The task archives are fetched and unpacked onto disk a few at a time (zstd and the network release the GIL); the
+    merge reads one file at a time and puts every page into storage as it goes (writer), the estimators point at them.
     """
     with tempfile.TemporaryDirectory(dir=get_tmp_dir()) as merge_dir:
-        task_dirs = []
-        for number, key in enumerate(keys):
-            archive = Path(merge_dir) / f"{number}.tar.gz"
+
+        def fetch(number: int, key: str) -> Path:
+            archive = Path(merge_dir) / f"{number}.tar.zst"
             result_storage.get_file(key, archive)
             task_dir = Path(merge_dir) / str(number)
             extract_results(archive, task_dir)
-            archive.unlink()
-            task_dirs.append(task_dir)
+            return task_dir
+
+        with ThreadPoolExecutor(max_workers=UNPACK_THREADS) as pool:
+            task_dirs = list(pool.map(fetch, range(len(keys)), keys))
         return merge_simulation_outputs(task_dirs, writer)
 
 

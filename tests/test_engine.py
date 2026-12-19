@@ -234,7 +234,7 @@ def test_recovery_fails_lost_simulations_and_starts_pending_ones(client, engine,
     db.session.query(SimulationModel).filter_by(id=lost).update({"job_state": EntityState.RUNNING.value})
     db.session.query(TaskModel).filter_by(simulation_id=lost).update({"task_state": EntityState.RUNNING.value})
     db.session.commit()
-    saved = cluster / "save.tar.gz"
+    saved = cluster / "save.tar.zst"
     saved.write_bytes(b"a save of a lost task")
     result_storage.put_file(result_storage.work_key(lost, 0), saved)
     assert stored_results()

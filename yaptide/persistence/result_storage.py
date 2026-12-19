@@ -246,7 +246,7 @@ def work_prefix(sim_id: int) -> str:
 
 def work_key(sim_id: int, task_id: int) -> str:
     """A task's result files, one archive"""
-    return f"{work_prefix(sim_id)}task_{task_id}.tar.gz"
+    return f"{work_prefix(sim_id)}task_{task_id}.tar.zst"
 
 
 def put_file(key: str, path: Path) -> None:
