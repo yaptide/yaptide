@@ -2,7 +2,8 @@
 
 A task runs the simulator in a working directory of its own, hands its progress to a callback and puts its result
 files, packed into one zstd compressed archive, into object storage (result_storage.work_key). The merge fetches and
-unpacks the archives a few at a time and puts each merged page into storage as it goes (PageWriter); the database then points at the pages.
+unpacks the archives a few at a time and puts each merged page into storage as it goes (PageWriter); the database
+then points at the pages.
 """
 
 import logging
@@ -198,10 +199,13 @@ def pack_results(work_dir: Path) -> Path:
     archive = work_dir / "results.tar.zst"
     # zstd at a low level: small where the results are sparse, and it unpacks many times faster than gzip, which
     # made unpacking the slowest step of a merge of many tasks
-    with open(archive, "wb") as raw, zstandard.ZstdCompressor(level=ARCHIVE_ZSTD_LEVEL).stream_writer(raw) as packed:
-        with tarfile.open(fileobj=packed, mode="w|") as tar:
-            for result_file in results_merger.result_files(work_dir):
-                tar.add(result_file, arcname=result_file.name)
+    with (
+        open(archive, "wb") as raw,
+        zstandard.ZstdCompressor(level=ARCHIVE_ZSTD_LEVEL).stream_writer(raw) as packed,
+        tarfile.open(fileobj=packed, mode="w|") as tar,
+    ):
+        for result_file in results_merger.result_files(work_dir):
+            tar.add(result_file, arcname=result_file.name)
     return archive
 
 
@@ -250,7 +254,8 @@ def remove_stale_work_dirs() -> None:
 def extract_results(archive: Path, task_dir: Path) -> None:
     """Unpacks a task's result files; anything but result files directly in the archive raises"""
     plain = archive.with_suffix(".tar")
-    with open(archive, "rb") as packed, open(plain, "wb") as unpacked:
+    # the archive is one merge_stored named in its own temporary directory, not a path given from outside
+    with open(archive, "rb") as packed, open(plain, "wb") as unpacked:  # skipcq: PTC-W6004
         zstandard.ZstdDecompressor().copy_stream(packed, unpacked)
     archive.unlink()
     members = []
@@ -299,6 +304,7 @@ def merge_stored(keys: list[str], writer: PageWriter) -> list[dict]:
     with tempfile.TemporaryDirectory(dir=get_tmp_dir()) as merge_dir:
 
         def fetch(number: int, key: str) -> Path:
+            """Downloads and unpacks the archive of one task into a directory of its own, which it returns"""
             archive = Path(merge_dir) / f"{number}.tar.zst"
             result_storage.get_file(key, archive)
             task_dir = Path(merge_dir) / str(number)

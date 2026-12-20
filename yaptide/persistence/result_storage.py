@@ -261,7 +261,8 @@ def get_file(key: str, path: Path) -> None:
     """Writes the object to the file; a missing object raises"""
     # one request, so the object cannot be replaced half way through (a download in parts could mix two)
     body = _internal().get_object(Bucket=bucket(), Key=key)["Body"]
-    with open(path, "wb") as file:
+    # the callers name the file in a temporary directory of their own, not a path given from outside
+    with open(path, "wb") as file:  # skipcq: PTC-W6004
         shutil.copyfileobj(body, file)
 
 
