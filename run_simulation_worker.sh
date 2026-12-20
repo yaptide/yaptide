@@ -55,10 +55,17 @@ export RAY_idle_worker_killing_time_threshold_ms="${RAY_idle_worker_killing_time
 # the log monitor, which hands the tasks' output to the engine's log, looks for new log files every 5 s instead
 # of 10 times a second; a new file is still read from its start
 export RAY_LOG_MONITOR_MANY_FILES_THRESHOLD=0 LOG_NAME_UPDATE_INTERVAL_S=5
+# Ray's own logs (mostly its periodic state dumps, about 100 MB a day while idle) grow in the container until they
+# rotate, by default at 512 MB per file with 5 backups; 50 MB with 2 backups bounds them (.env may set other values)
+export RAY_ROTATION_MAX_BYTES="${RAY_ROTATION_MAX_BYTES:-$((50 * 1024 * 1024))}"
+export RAY_ROTATION_BACKUP_COUNT="${RAY_ROTATION_BACKUP_COUNT:-2}"
 
 # Ray runs in the background, the engine in the foreground: when the engine stops, the container restarts
 # with everything that ran on it
-ray start --head --port=6379 --num-cpus="$NUM_CPUS" --object-store-memory=$((768 * 1024 * 1024)) \
+# the object store holds only each simulation's input (tens to hundreds of kB) and task results too large to return
+# inline (logfiles of failed tasks); the results go through storage. 512 MB is plenty and well inside the container's
+# /dev/shm (shm_size: 1gb in docker-compose.yml), which the store must fit in; Ray's minimum is 75 MB
+ray start --head --port=6379 --num-cpus="$NUM_CPUS" --object-store-memory=$((512 * 1024 * 1024)) \
     --include-dashboard=false --disable-usage-stats
 # imported, not run as __main__: Ray would then send the engine's actors by value, with the database object in them
 exec python -c "from yaptide.engine.engine import main; main()"
