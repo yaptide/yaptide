@@ -1822,14 +1822,14 @@ tests = ["coverage[toml] (==5.0.4)", "pytest (>=6.0.0,<7.0.0)"]
 
 [[package]]
 name = "pymchelper"
-version = "2.8.5"
+version = "2.10.0"
 description = "Python toolkit for SHIELD-HIT12A and FLUKA"
 optional = false
-python-versions = ">=3.9"
+python-versions = ">=3.10"
 groups = ["main"]
 files = [
-    {file = "pymchelper-2.8.5-py2.py3-none-any.whl", hash = "sha256:45b0888c47692c70518085bf36d65a901b7aa463b1229e6d06a58668203e85c1"},
-    {file = "pymchelper-2.8.5.tar.gz", hash = "sha256:5f0e1331bd21bdfc07f45d3872ac5d041ff3b617871ed62c934e8c58298ea5e0"},
+    {file = "pymchelper-2.10.0-py3-none-any.whl", hash = "sha256:61442e26e3766d6394494bfdcb7f94a9272c606522f0ade5237f34bddcc5fac0"},
+    {file = "pymchelper-2.10.0.tar.gz", hash = "sha256:411eab8a1871816560d0b5f464b23d127f1071123ae4bd0d81d3faaea9b16335"},
 ]
 
 [package.dependencies]
@@ -1844,7 +1844,7 @@ full = ["bashplotlib", "h5py", "hipsterplot", "matplotlib", "pydicom", "pytrip98
 hdf = ["h5py"]
 image = ["matplotlib"]
 pytrip = ["pytrip98"]
-test = ["flake8 (==7.3.0)", "mcpl (==1.6.2)", "pre-commit (==3.7.1) ; python_version < \"3.10\"", "pre-commit (==4.5.0) ; python_version >= \"3.10\"", "pytest (==8.4.2)", "pytest-rerunfailures", "requests (==2.32.5)", "scipy", "sphinx (>=7.0)", "yapf (==0.43.0)"]
+test = ["flake8 (==7.3.0)", "mcpl (==1.6.2)", "pre-commit (==4.5.0)", "pytest (==9.0.3)", "pytest-rerunfailures", "scipy", "sphinx (>=7.0)", "yapf (==0.43.0)"]
 
 [[package]]
 name = "pynacl"
@@ -2712,4 +2712,4 @@ cffi = ["cffi (>=1.17,<2.0) ; platform_python_implementation != \"PyPy\" and pyt
 [metadata]
 lock-version = "2.1"
 python-versions = ">=3.10,<3.13"
-content-hash = "b7d336f36a0b11e0fa18f0d1326ed92e0f6bbb198dbc055950ff593d6fd4fe57"
+content-hash = "2a957e58d98cc14349b7b23467dca447f31b7d82c47942c001ab0b513f266d13"
