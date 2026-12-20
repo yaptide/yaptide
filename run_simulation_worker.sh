@@ -63,8 +63,10 @@ export RAY_ROTATION_BACKUP_COUNT="${RAY_ROTATION_BACKUP_COUNT:-2}"
 # Ray runs in the background, the engine in the foreground: when the engine stops, the container restarts
 # with everything that ran on it
 # the object store holds only each simulation's input (tens to hundreds of kB) and task results too large to return
-# inline (logfiles of failed tasks); the results go through storage. 512 MB is plenty and well inside the container's
-# /dev/shm (shm_size: 1gb in docker-compose.yml), which the store must fit in; Ray's minimum is 75 MB
+# inline (logfiles of failed tasks); the results go through storage, so 512 MB is plenty (Ray's minimum is 75 MB).
+# The store lives in /dev/shm, which Docker limits to 64 MB per container unless set otherwise: docker-compose.yml
+# gives this service shm_size: 1gb. The store must stay below that limit; Ray puts a store /dev/shm cannot hold
+# under /tmp on disk instead, which is much slower. A larger store needs a larger shm_size too.
 ray start --head --port=6379 --num-cpus="$NUM_CPUS" --object-store-memory=$((512 * 1024 * 1024)) \
     --include-dashboard=false --disable-usage-stats
 # imported, not run as __main__: Ray would then send the engine's actors by value, with the database object in them
