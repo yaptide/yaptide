@@ -270,18 +270,25 @@ def test_objects_are_removed_in_batches_as_they_are_listed(monkeypatch):
     """Each listed batch goes in one request, with the client given time and retries; a refused key raises"""
     client = mock.Mock()
     keys = [{"Key": f"simulations/7/dose/{i}/0123456789abcdef/zarr.json"} for i in range(3)]
-    client.get_paginator.return_value.paginate.return_value = [{"Contents": keys[:2]}, {"Contents": keys[2:]}, {}]
+    paginate = client.get_paginator.return_value.paginate
+    # the pages, then nothing left by the tasks under work/
+    paginate.side_effect = lambda **kwargs: (
+        [{"Contents": keys[:2]}, {"Contents": keys[2:]}, {}] if kwargs["Prefix"].startswith("simulations/") else [{}]
+    )
     client.delete_objects.return_value = {}
     clients = []
     monkeypatch.setattr(result_storage, "_client", lambda *args, **kwargs: clients.append(kwargs) or client)
 
     result_storage.delete_simulation(7)
 
-    assert clients == [{"read_timeout_seconds": 120, "attempts": 5}]
-    paginate = client.get_paginator.return_value.paginate
-    assert paginate.call_args.kwargs["Prefix"] == "simulations/7/"
+    assert clients == [{"read_timeout_seconds": 120, "attempts": 5}] * 2
+    assert [call.kwargs["Prefix"] for call in paginate.call_args_list] == ["simulations/7/", "work/7/"]
     assert paginate.call_args.kwargs["PaginationConfig"] == {"PageSize": result_storage.DELETE_BATCH}
     assert [call.kwargs["Delete"]["Objects"] for call in client.delete_objects.call_args_list] == [keys[:2], keys[2:]]
+
+    paginate.reset_mock()
+    result_storage.delete_simulation(7, pages=False)
+    assert [call.kwargs["Prefix"] for call in paginate.call_args_list] == ["work/7/"]
 
     client.delete_objects.return_value = {"Errors": [keys[0]]}
     with pytest.raises(RuntimeError):
@@ -295,3 +302,21 @@ def test_the_backend_needs_the_bucket(monkeypatch):
 
     with pytest.raises(RuntimeError, match="RESULTS_S3_BUCKET, RESULTS_S3_SECRET_KEY"):
         create_app()
+
+
+def test_the_expiry_of_task_results_keeps_the_buckets_other_rules():
+    """The lifecycle rules are written all at once: an administrator's rule survives, the engine's is not doubled"""
+    client = result_storage._internal()  # skipcq: PYL-W0212
+    admin_rule = {"ID": "admin", "Filter": {"Prefix": "tmp/"}, "Expiration": {"Days": 7}, "Status": "Enabled"}
+    client.put_bucket_lifecycle_configuration(
+        Bucket=result_storage.bucket(), LifecycleConfiguration={"Rules": [admin_rule]}
+    )
+    try:
+        result_storage.expire_objects()
+        result_storage.expire_objects()
+        rules = client.get_bucket_lifecycle_configuration(Bucket=result_storage.bucket())["Rules"]
+    finally:
+        client.delete_bucket_lifecycle(Bucket=result_storage.bucket())
+    by_id = {rule["ID"]: rule for rule in rules}
+    assert sorted(by_id) == ["admin", "work"]
+    assert by_id["work"]["Expiration"]["Days"] == result_storage.WORK_EXPIRY_DAYS
