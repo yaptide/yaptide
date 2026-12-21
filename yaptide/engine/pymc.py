@@ -5,6 +5,7 @@ import signal
 import subprocess
 import tempfile
 import threading
+import time
 import math
 from datetime import datetime
 from pathlib import Path
@@ -93,12 +94,19 @@ def update_rng_seed_in_fluka_file(input_file: Path, task_id: int) -> None:
     update_fluka_function(str(input_file.resolve()), random_seed)
 
 
-def execute_simulation_subprocess(dir_path: Path, command_as_list: list[str]) -> tuple[bool, str, str]:
+class TaskTimeLimitExceeded(RuntimeError):
+    """The simulator ran longer than a task may; it was killed"""
+
+
+def execute_simulation_subprocess(
+    dir_path: Path, command_as_list: list[str], seconds_limit: Optional[float] = None
+) -> tuple[bool, str, str]:
     """Runs the simulator and returns whether it succeeded, with its output
 
     A cancel of the task interrupts the wait (Ray raises KeyboardInterrupt in it), and the simulator is then killed
     with every process it started. Ray's force cancel would kill the whole worker process instead, which can also
-    take down a task of another simulation just handed to that worker.
+    take down a task of another simulation just handed to that worker. A simulator still running after seconds_limit
+    is killed the same way and TaskTimeLimitExceeded raised, whatever it reported meanwhile.
     """
     try:
         # its own process group, so the processes it starts (e.g. rfluka's) die with it
@@ -113,6 +121,7 @@ def execute_simulation_subprocess(dir_path: Path, command_as_list: list[str]) ->
     except Exception as e:  # skipcq: PYL-W0703
         logging.error("Exception while running simulation: %s", e)
         return False, "", ""
+    deadline = None if seconds_limit is None else time.monotonic() + seconds_limit
     try:
         # short waits, so a cancel interrupts it at once
         while True:
@@ -120,7 +129,10 @@ def execute_simulation_subprocess(dir_path: Path, command_as_list: list[str]) ->
                 command_stdout, command_stderr = process.communicate(timeout=1)
                 break
             except subprocess.TimeoutExpired:
-                continue
+                if deadline is not None and time.monotonic() > deadline:
+                    raise TaskTimeLimitExceeded(
+                        f"the simulator ran longer than {seconds_limit:g} s and was killed"
+                    ) from None
     finally:
         if process.poll() is None:
             os.killpg(process.pid, signal.SIGKILL)
@@ -194,7 +206,10 @@ def read_shieldhit_file(
         # if logfile was not created in the first max_wait_for_file_seconds, task is marked as failed
         if logfile is None:
             logging.error("Log file for task %d not found", task_id)
-            up_dict = {"task_state": EntityState.FAILED.value, "end_time": datetime.utcnow().isoformat(sep=" ")}
+            up_dict = {
+                "task_state": EntityState.FAILED.value,
+                "end_time": datetime.utcnow().isoformat(sep=" ", timespec="microseconds"),
+            }
             report(up_dict)
             return
         logging.debug("Log file for task %d found", task_id)
@@ -247,7 +262,7 @@ def read_shieldhit_file(
                 requested_primaries = int(splitted[1])
                 up_dict = {
                     "simulated_primaries": 0,
-                    "start_time": utc_now.isoformat(sep=" "),
+                    "start_time": utc_now.isoformat(sep=" ", timespec="microseconds"),
                     "task_state": EntityState.RUNNING.value,
                 }
                 logging.debug("Sending update for task %d", task_id)
@@ -257,7 +272,7 @@ def read_shieldhit_file(
                 logging.info("Parsing log file for task %d finished", task_id)
                 up_dict = {
                     "simulated_primaries": simulated_primaries,
-                    "end_time": utc_now.isoformat(sep=" "),
+                    "end_time": utc_now.isoformat(sep=" ", timespec="microseconds"),
                     "task_state": EntityState.COMPLETED.value,
                 }
                 logging.info("Sending final update for task %d, simulated primaries %d", task_id, simulated_primaries)
@@ -271,11 +286,17 @@ def read_shieldhit_file(
             )
     except TimeoutError as err:
         logging.error("Simulation watcher %d timed out: %s", task_id, err)
-        up_dict = {"task_state": EntityState.FAILED.value, "end_time": datetime.utcnow().isoformat(sep=" ")}
+        up_dict = {
+            "task_state": EntityState.FAILED.value,
+            "end_time": datetime.utcnow().isoformat(sep=" ", timespec="microseconds"),
+        }
         report(up_dict)
     except Exception as err:  # skipcq: PYL-W0703
         logging.error("Error while monitoring log file for task %d: %s", task_id, err)
-        up_dict = {"task_state": EntityState.FAILED.value, "end_time": datetime.utcnow().isoformat(sep=" ")}
+        up_dict = {
+            "task_state": EntityState.FAILED.value,
+            "end_time": datetime.utcnow().isoformat(sep=" ", timespec="microseconds"),
+        }
         report(up_dict)
     finally:
         if logfile is not None:
@@ -344,7 +365,10 @@ def read_fluka_file(
         # if logfile was not created in the first max_wait_for_file_seconds, task is marked as failed
         if logfile is None:
             logging.error("Log file for task %d not found", task_id)
-            up_dict = {"task_state": EntityState.FAILED.value, "end_time": datetime.utcnow().isoformat(sep=" ")}
+            up_dict = {
+                "task_state": EntityState.FAILED.value,
+                "end_time": datetime.utcnow().isoformat(sep=" ", timespec="microseconds"),
+            }
             report(up_dict)
             return
         logging.debug("Log file for task %d found", task_id)
@@ -364,11 +388,17 @@ def read_fluka_file(
         )
     except TimeoutError as err:
         logging.error("Simulation watcher %d timed out: %s", task_id, err)
-        up_dict = {"task_state": EntityState.FAILED.value, "end_time": datetime.utcnow().isoformat(sep=" ")}
+        up_dict = {
+            "task_state": EntityState.FAILED.value,
+            "end_time": datetime.utcnow().isoformat(sep=" ", timespec="microseconds"),
+        }
         report(up_dict)
     except Exception as err:  # skipcq: PYL-W0703
         logging.error("Error while monitoring log file for task %d: %s", task_id, err)
-        up_dict = {"task_state": EntityState.FAILED.value, "end_time": datetime.utcnow().isoformat(sep=" ")}
+        up_dict = {
+            "task_state": EntityState.FAILED.value,
+            "end_time": datetime.utcnow().isoformat(sep=" ", timespec="microseconds"),
+        }
         report(up_dict)
     finally:
         if logfile is not None:

@@ -4,6 +4,7 @@ import os
 import platform
 import queue
 import time
+from datetime import datetime
 from pathlib import Path
 from unittest import mock
 
@@ -13,6 +14,7 @@ from sqlalchemy.exc import OperationalError
 
 from yaptide.engine import engine as engine_module
 from yaptide.engine.engine import Engine
+from yaptide.engine.pymc import TaskTimeLimitExceeded, execute_simulation_subprocess
 from yaptide.engine.simulation import WORK_DIR_PREFIX, backend_app
 from yaptide.persistence import result_storage
 from yaptide.persistence.database import db
@@ -214,16 +216,26 @@ def _alive(pid: int) -> bool:
     return True
 
 
-def test_overdue_task_is_stopped_and_fails(client, engine, monkeypatch):
-    """A task running longer than allowed is killed and counts as failed"""
+def test_task_running_too_long_is_killed_and_fails(client, engine, monkeypatch, cluster):
+    """A simulator running longer than allowed is killed by its task, which counts as failed"""
+    monkeypatch.setattr(engine_module, "TASK_SECONDS_LIMIT", 3)
     simulation_id = submit(client, "FAKE_SLEEP", ntasks=1)
-    run_until(engine, lambda: task_states(simulation_id) == [EntityState.RUNNING.value])
-    monkeypatch.setattr(engine_module, "TASK_SECONDS_LIMIT", 0)
-    engine.stop_overdue()
+    run_until(engine, lambda: len(list(cluster.glob(f"{WORK_DIR_PREFIX}{simulation_id}_*/fake.pid"))) == 1)
+    (pid_file,) = cluster.glob(f"{WORK_DIR_PREFIX}{simulation_id}_*/fake.pid")
+    pid = int(pid_file.read_text())
 
     run_until(engine, lambda: state(simulation_id) == EntityState.FAILED.value and not engine.running)
 
     assert task_states(simulation_id) == [EntityState.FAILED.value]
+    assert not _alive(pid)
+
+
+def test_time_limit_does_not_depend_on_what_the_simulator_reports(tmp_path):
+    """The limit is counted by the task itself from the simulator's start, also when its log monitor gave up"""
+    started = time.monotonic()
+    with pytest.raises(TaskTimeLimitExceeded):
+        execute_simulation_subprocess(tmp_path, ["sleep", "60"], seconds_limit=1)
+    assert time.monotonic() - started < 10
 
 
 def test_recovery_fails_lost_simulations_and_starts_pending_ones(client, engine, cluster):
@@ -391,6 +403,140 @@ def test_database_failure_while_collecting_is_retried(client, engine, monkeypatc
     run_until(engine, lambda: state(simulation_id) == EntityState.COMPLETED.value and not engine.running)
 
     assert task_states(simulation_id) == [EntityState.COMPLETED.value] * 2
+
+
+def test_merge_that_fails_to_start_is_started_by_a_later_sweep(client, engine, monkeypatch):
+    """The last task of the only running simulation finishing while the database is down: no task and no merge is
+    left to wait for, and the sweep still starts the merge; the logs of its tasks are stored once
+    """
+    original_result = Engine.task_result
+
+    def with_logfiles(simulation_id: int, running, ref) -> dict:
+        """Every task leaves a log, as failed tasks do"""
+        return {**original_result(simulation_id, running, ref), "logfiles": {f"task_{running.tasks[ref]}.log": "x"}}
+
+    original_update = engine_module.update_simulation_state
+    failures = []
+
+    def database_down_once(simulation, update_dict: dict) -> None:
+        """The first try to queue the merge meets a database that is restarting"""
+        if not failures and update_dict.get("job_state") == EntityState.MERGING_QUEUED.value:
+            failures.append(simulation.id)
+            raise OperationalError("UPDATE", {}, Exception("the database system is shutting down"))
+        original_update(simulation, update_dict)
+
+    monkeypatch.setattr(Engine, "task_result", staticmethod(with_logfiles))
+    monkeypatch.setattr(engine_module, "update_simulation_state", database_down_once)
+    simulation_id = submit(client, "regular run")
+    deadline = time.time() + 60
+    while state(simulation_id) != EntityState.COMPLETED.value and time.time() < deadline:
+        try:
+            engine.sweep()
+        except OperationalError:
+            db.session.rollback()
+        time.sleep(0.2)
+
+    assert failures == [simulation_id]
+    assert state(simulation_id) == EntityState.COMPLETED.value
+    assert db.session.query(LogfilesModel).filter_by(simulation_id=simulation_id).count() == 1
+
+
+def test_progress_a_failing_save_could_not_write_is_saved_later(client, engine, monkeypatch):
+    """A task's one RUNNING, drained from the inbox while the database is down, is not lost"""
+    original = Engine.save_task_updates
+    failures = []
+
+    def database_down_once(simulation_id: int, updates: list[dict]) -> None:
+        """The first save of a new task state meets a database that is restarting"""
+        if not failures and any("task_state" in update["update_dict"] for update in updates):
+            failures.append(simulation_id)
+            raise OperationalError("UPDATE", {}, Exception("the database system is shutting down"))
+        original(simulation_id, updates)
+
+    monkeypatch.setattr(Engine, "save_task_updates", staticmethod(database_down_once))
+    simulation_id = submit(client, "FAKE_SLEEP", ntasks=1)
+    engine.sweep()
+    deadline = time.time() + 60
+    while task_states(simulation_id) != [EntityState.RUNNING.value] and time.time() < deadline:
+        try:
+            engine.save_progress()
+        except OperationalError:
+            db.session.rollback()
+        time.sleep(0.2)
+
+    assert failures == [simulation_id]
+    assert task_states(simulation_id) == [EntityState.RUNNING.value]
+    db.session.remove()
+    assert db.session.query(TaskModel).filter_by(simulation_id=simulation_id).one().start_time
+    refs = list(engine.running[simulation_id].tasks)
+    engine.stop(simulation_id)
+    ray.wait(refs, timeout=60)
+
+
+def test_put_back_progress_stays_under_newer_reports(cluster):
+    """Progress put back after a failed save does not overwrite what the task reported since"""
+    inbox = engine_module.ProgressInbox.remote()
+    ray.get(inbox.report.remote(1, 0, {"simulated_primaries": 20}))
+    ray.get(inbox.put_back.remote({(1, 0): {"task_state": "RUNNING", "simulated_primaries": 10}}))
+    assert ray.get(inbox.drain.remote()) == {(1, 0): {"task_state": "RUNNING", "simulated_primaries": 20}}
+    ray.kill(inbox)
+
+
+def test_throttled_new_state_does_not_watch_the_inbox_again_until_the_save(engine, monkeypatch):
+    """Watched while the notice is still set, the inbox would send the next event at once, and again, until the save"""
+    watches = []
+
+    def watch() -> None:
+        """Counts the watches"""
+        watches.append(1)
+        engine.inbox_watched = True
+
+    monkeypatch.setattr(engine, "watch_inbox", watch)
+    engine.progress_saved = time.monotonic()
+    engine.handle("NEW_STATE", None)
+    assert not watches
+
+    engine.save_progress()
+    assert watches == [1]
+    engine.save_progress()
+    assert watches == [1]
+
+
+def test_engine_waits_out_the_database_instead_of_giving_up(client, monkeypatch):
+    """The database out of reach for longer than the engine gives up on other failures: it keeps trying"""
+    engine = Engine()
+    monkeypatch.setattr(engine_module, "GIVE_UP_SECONDS", -1)
+    failures = []
+
+    def database_down_four_times() -> None:
+        """The database is out of reach for four sweeps, then the test ends the engine"""
+        if len(failures) < 4:
+            failures.append(1)
+            raise OperationalError("SELECT", {}, Exception("connection refused"))
+        raise RuntimeError("stop the test engine")
+
+    sleeps = []
+    monkeypatch.setattr(engine, "sweep", database_down_four_times)
+    monkeypatch.setattr(engine_module.time, "sleep", sleeps.append)
+    with pytest.raises(RuntimeError, match="stop the test engine"):
+        engine.run()
+    assert len(failures) == 4
+    assert sleeps == [1, 2, 4, 8]
+
+
+def test_times_always_carry_microseconds(monkeypatch):
+    """The models parse times with microseconds; isoformat leaves them out when they are 0"""
+
+    class Midnight(datetime):
+        """A clock at a whole second"""
+
+        @classmethod
+        def utcnow(cls):
+            """Midnight, no microseconds"""
+            return cls(2026, 1, 1)
+
+    monkeypatch.setattr(engine_module, "datetime", Midnight)
+    assert datetime.strptime(engine_module.now(), "%Y-%m-%d %H:%M:%S.%f") == datetime(2026, 1, 1)
 
 
 def test_new_task_states_save_the_progress_at_most_twice_a_second(engine, monkeypatch):

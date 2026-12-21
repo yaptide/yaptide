@@ -15,7 +15,7 @@ import shutil
 import threading
 import time
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta
+from datetime import datetime
 from pathlib import Path
 from typing import Optional
 
@@ -53,11 +53,15 @@ SWEEP_SECONDS = 0.5
 PROGRESS_SECONDS = 1
 # a new task state saves the progress at once, but not more often than this: many short tasks change states often
 NEW_STATE_SAVE_SECONDS = 0.5
-# a task running longer is stopped, as the Celery workers did; checked once a minute
+# a simulator running longer is killed by its task, as the Celery workers did: from its start, whatever it reports,
+# not counting the time the task waited for a free core
 TASK_SECONDS_LIMIT = 10 * 3600
-OVERDUE_CHECK_SECONDS = 60
-# the engine gives up and restarts with its container after failing for this long
+# the engine gives up and restarts with its container after failing for this long; not for the database being out of
+# reach, which a restart would not mend and which would fail every running simulation
 GIVE_UP_SECONDS = 60
+# waits between attempts while the database is out of reach, doubling up to the longest
+DATABASE_RETRY_SECONDS = 1
+DATABASE_RETRY_MAX_SECONDS = 30
 # the engine looks this often for objects under work/ of simulations no longer in the database: simulations deleted
 # while their tasks stored results, removals that failed
 ORPHAN_SWEEP_SECONDS = 3600
@@ -88,6 +92,13 @@ class ProgressInbox:
         updates, self.updates = self.updates, {}
         return updates
 
+    def put_back(self, updates: dict[tuple[int, int], dict]) -> None:
+        """Takes back drained updates the engine could not save, under what the tasks reported since"""
+        for key, update_dict in updates.items():
+            self.updates[key] = {**update_dict, **self.updates.get(key, {})}
+            if "task_state" in update_dict:
+                self.new_state.set()
+
     @ray.method(concurrency_group="wait")
     def state_changed(self) -> None:
         """Returns once a waiting update changes a task's state, e.g. to RUNNING"""
@@ -95,14 +106,16 @@ class ProgressInbox:
 
 
 @ray.remote(num_cpus=1, max_retries=0)
-def run_task(inbox, files_dict: dict, sim_type: str, simulation_id: int, task_id: int, work_dir: str) -> dict:
-    """One simulation task; its progress goes to the inbox"""
+def run_task(
+    inbox, files_dict: dict, sim_type: str, simulation_id: int, task_id: int, work_dir: str, seconds_limit: float
+) -> dict:
+    """One simulation task; its progress goes to the inbox, its simulator is killed after seconds_limit"""
 
     def report(update_dict: dict) -> None:
         """Hands a progress update to the inbox"""
         inbox.report.remote(simulation_id, task_id, update_dict)
 
-    return run_simulation(files_dict, task_id, sim_type, Path(work_dir), simulation_id, report)
+    return run_simulation(files_dict, task_id, sim_type, Path(work_dir), simulation_id, report, seconds_limit)
 
 
 # a merge killed for memory must not be retried forever, which Ray does unless retries are off;
@@ -176,7 +189,8 @@ class Running:
 
 def now() -> str:
     """Current time as the task and simulation updates carry it"""
-    return datetime.utcnow().isoformat(sep=" ")
+    # always with microseconds, which the models parse; isoformat leaves them out when they are 0
+    return datetime.utcnow().isoformat(sep=" ", timespec="microseconds")
 
 
 class Engine:
@@ -190,19 +204,23 @@ class Engine:
         self.removing: dict[int, ray.ObjectRef] = {}
         self.running: dict[int, Running] = {}
         self.progress_saved = 0.0
+        # whether a NEW_STATE event will come; not while saves are throttled (the next round of progress re-arms it)
+        self.inbox_watched = False
         # (event, simulation id): FINISHED and NEW_STATE from Ray, SWEEP
         self.events: queue.Queue = queue.Queue()
 
     def run(self) -> None:
         """Handles events as they come, sweeps the database twice a second, saves progress every second while
-        simulations run and at once when a task changes its state, until failing for a minute
+        simulations run and at once when a task changes its state, until failing for a minute (waits out the
+        database being out of reach, however long)
         """
         self.recover()
         self.watch_inbox()
         last_sweep = float("-inf")
-        last_progress = last_overdue_check = time.monotonic()
+        last_progress = time.monotonic()
         last_orphan_sweep = float("-inf")
         failing_since = None
+        database_retry = 0.0
         while True:
             try:
                 event = self.events.get(timeout=SWEEP_SECONDS)
@@ -219,19 +237,26 @@ class Engine:
                     # what tasks of stopped simulations report is dropped anyway, so it can wait in the inbox
                     if self.running:
                         self.save_progress()
-                if time.monotonic() - last_overdue_check >= OVERDUE_CHECK_SECONDS:
-                    last_overdue_check = time.monotonic()
-                    self.stop_overdue()
                 if time.monotonic() - last_orphan_sweep >= ORPHAN_SWEEP_SECONDS:
                     last_orphan_sweep = time.monotonic()
                     self.delete_orphans()
                 failing_since = None
+                database_retry = 0.0
+            except DATABASE_FAILURES as error:
+                # the tasks run on meanwhile; what the failed step missed is caught by a sweep once it is back
+                database_retry = min(max(2 * database_retry, DATABASE_RETRY_SECONDS), DATABASE_RETRY_MAX_SECONDS)
+                if database_retry == DATABASE_RETRY_SECONDS:
+                    logging.exception("Handling %s failed, the database is out of reach", event)
+                else:
+                    logging.warning("The database is still out of reach (%s), next try in %g s", error, database_retry)
+                time.sleep(database_retry)
+                last_sweep = float("-inf")
             except Exception:  # skipcq: PYL-W0703
                 logging.exception("Handling %s failed", event)
                 failing_since = failing_since or time.monotonic()
                 if time.monotonic() - failing_since > GIVE_UP_SECONDS:
                     raise
-                # what the failed step missed, e.g. while the database is down, is caught by the next sweep
+                # what the failed step missed is caught by the next sweep
                 time.sleep(1)
                 last_sweep = float("-inf")
             finally:
@@ -242,13 +267,11 @@ class Engine:
         if event == "SWEEP":
             self.sweep()
         elif event == "NEW_STATE":
-            # watched again after the drain, which resets the notice; also when the save fails
-            try:
-                # otherwise the next round of progress saves it, within a second
-                if time.monotonic() - self.progress_saved >= NEW_STATE_SAVE_SECONDS:
-                    self.save_progress()
-            finally:
-                self.watch_inbox()
+            self.inbox_watched = False
+            # otherwise the next round of progress saves it, within a second, and watches the inbox again: watched now,
+            # the notice still set would send the next event at once, and again, until the save
+            if time.monotonic() - self.progress_saved >= NEW_STATE_SAVE_SECONDS:
+                self.save_progress()
         elif event == "FINISHED" and simulation_id in self.running:
             running = self.running[simulation_id]
             ready, _ = ray.wait(running.refs(), num_returns=len(running.refs()), timeout=0)
@@ -292,6 +315,7 @@ class Engine:
         """An event comes when a task reports a new state, so e.g. RUNNING is saved without waiting for the next
         round of progress
         """
+        self.inbox_watched = True
         self.watch(self.inbox.state_changed.remote(), None, "NEW_STATE")
 
     def recover(self) -> None:
@@ -350,7 +374,9 @@ class Engine:
         task_ids = sorted(task.task_id for task in simulation.tasks)
         work_dirs = {task_id: get_tmp_dir() / f"{WORK_DIR_PREFIX}{simulation.id}_{task_id}" for task_id in task_ids}
         tasks = {
-            run_task.remote(self.inbox, files_ref, simulation.sim_type, simulation.id, task_id, str(work_dir)): task_id
+            run_task.remote(
+                self.inbox, files_ref, simulation.sim_type, simulation.id, task_id, str(work_dir), TASK_SECONDS_LIMIT
+            ): task_id
             for task_id, work_dir in work_dirs.items()
         }
         self.running[simulation.id] = Running(tasks=tasks, work_dirs=work_dirs)
@@ -359,14 +385,28 @@ class Engine:
         logging.info("Started simulation %d with %d tasks", simulation.id, len(tasks))
 
     def save_progress(self) -> None:
-        """Saves the progress the tasks reported since the last save"""
+        """Saves the progress the tasks reported since the last save; what a failing save could not write goes back
+        to the inbox, e.g. a task's one RUNNING
+        """
         self.progress_saved = time.monotonic()
-        by_simulation: dict[int, list[dict]] = {}
-        for (simulation_id, task_id), update_dict in ray.get(self.inbox.drain.remote()).items():
-            by_simulation.setdefault(simulation_id, []).append({"task_id": task_id, "update_dict": update_dict})
-        for simulation_id, updates in by_simulation.items():
-            if simulation_id in self.running:
-                self.save_task_updates(simulation_id, updates)
+        try:
+            drained = ray.get(self.inbox.drain.remote())
+            by_simulation: dict[int, list[dict]] = {}
+            for (simulation_id, task_id), update_dict in drained.items():
+                by_simulation.setdefault(simulation_id, []).append({"task_id": task_id, "update_dict": update_dict})
+            for simulation_id, updates in list(by_simulation.items()):
+                if simulation_id in self.running:
+                    try:
+                        self.save_task_updates(simulation_id, updates)
+                    except BaseException:
+                        unsaved = {key: update for key, update in drained.items() if key[0] in by_simulation}
+                        self.inbox.put_back.remote(unsaved)
+                        raise
+                # saved, or of a simulation no longer running: nothing to put back
+                del by_simulation[simulation_id]
+        finally:
+            if not self.inbox_watched:
+                self.watch_inbox()
 
     @staticmethod
     def save_task_updates(simulation_id: int, updates: list[dict]) -> None:
@@ -380,10 +420,9 @@ class Engine:
     def collect_finished(self) -> None:
         """Takes the results of finished tasks; when all tasks of a simulation finished, merges them"""
         refs = [ref for running in self.running.values() for ref in running.refs()]
-        if not refs:
-            return
-        ready, _ = ray.wait(refs, num_returns=len(refs), timeout=0)
-        ready = set(ready)
+        # also with nothing to wait for: a simulation whose tasks all finished may still need its merge started,
+        # after a start that failed
+        ready = set(ray.wait(refs, num_returns=len(refs), timeout=0)[0]) if refs else set()
         for simulation_id, running in list(self.running.items()):
             self.collect_guarded(simulation_id, running, ready)
 
@@ -434,9 +473,10 @@ class Engine:
             self.stop(simulation_id)
             return
         if running.logfiles:
+            # committed with the state that follows, so a start that fails and is repeated stores them once
             logfiles = LogfilesModel(simulation_id=simulation_id)
             logfiles.data = running.logfiles
-            add_object_to_db(logfiles)
+            add_object_to_db(logfiles, make_commit=False)
         if not running.result_keys:
             self.fail(simulation_id)
             return
@@ -469,21 +509,6 @@ class Engine:
             if states.get(simulation_id, EntityState.CANCELED.value) == EntityState.CANCELED.value:
                 logging.info("Stopping simulation %d, cancelled or deleted", simulation_id)
                 self.stop(simulation_id)
-
-    def stop_overdue(self) -> None:
-        """Kills tasks running longer than allowed; they then finish as failed"""
-        if not self.running:
-            return
-        overdue = db.session.query(TaskModel.simulation_id, TaskModel.task_id).filter(
-            TaskModel.simulation_id.in_(self.running),
-            TaskModel.task_state == EntityState.RUNNING.value,
-            TaskModel.start_time < datetime.utcnow() - timedelta(seconds=TASK_SECONDS_LIMIT),
-        )
-        for simulation_id, task_id in overdue:
-            for ref, running_task_id in self.running[simulation_id].tasks.items():
-                if running_task_id == task_id:
-                    logging.warning("Task %d of simulation %d runs too long, stopping it", task_id, simulation_id)
-                    ray.cancel(ref)
 
     def stop(self, simulation_id: int) -> None:
         """Kills what still runs for a simulation and removes its directories and what its tasks stored"""

@@ -302,3 +302,21 @@ def test_the_backend_needs_the_bucket(monkeypatch):
 
     with pytest.raises(RuntimeError, match="RESULTS_S3_BUCKET, RESULTS_S3_SECRET_KEY"):
         create_app()
+
+
+def test_the_expiry_of_task_results_keeps_the_buckets_other_rules():
+    """The lifecycle rules are written all at once: an administrator's rule survives, the engine's is not doubled"""
+    client = result_storage._internal()  # skipcq: PYL-W0212
+    admin_rule = {"ID": "admin", "Filter": {"Prefix": "tmp/"}, "Expiration": {"Days": 7}, "Status": "Enabled"}
+    client.put_bucket_lifecycle_configuration(
+        Bucket=result_storage.bucket(), LifecycleConfiguration={"Rules": [admin_rule]}
+    )
+    try:
+        result_storage.expire_objects()
+        result_storage.expire_objects()
+        rules = client.get_bucket_lifecycle_configuration(Bucket=result_storage.bucket())["Rules"]
+    finally:
+        client.delete_bucket_lifecycle(Bucket=result_storage.bucket())
+    assert sorted(rule["ID"] for rule in rules) == ["admin", "work"]
+    work = next(rule for rule in rules if rule["ID"] == "work")
+    assert work["Expiration"]["Days"] == result_storage.WORK_EXPIRY_DAYS

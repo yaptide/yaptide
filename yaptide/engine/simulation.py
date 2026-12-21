@@ -15,9 +15,9 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime
-from functools import lru_cache
+from functools import cache
 from pathlib import Path
-from typing import Callable
+from typing import Callable, Optional
 
 import numpy as np
 import zstandard
@@ -73,11 +73,13 @@ def run_simulation(
     work_dir: Path,
     simulation_id: int,
     report: Callable[[dict], None],
+    seconds_limit: Optional[float] = None,
 ) -> dict:
     """Runs one simulation task in work_dir and returns what the engine needs from it
 
     The result files go to storage under the returned "result_key", for the merge; work_dir is removed.
     Progress goes to report while the simulator runs; the final state of the task is in the returned "final_update".
+    A simulator running longer than seconds_limit is killed and TaskTimeLimitExceeded raised.
     """
     logging.info("Running simulation, simulation_id: %s, task_id: %d, directory: %s", simulation_id, task_id, work_dir)
     work_dir.mkdir(parents=True, exist_ok=True)
@@ -85,9 +87,11 @@ def run_simulation(
     try:
         write_simulation_input_files(files_dict=files_dict, output_dir=work_dir)
         if sim_type == "shieldhit":
-            simulation_result = run_single_simulation_for_shieldhit(work_dir, task_id, simulation_id, report)
+            simulation_result = run_single_simulation_for_shieldhit(
+                work_dir, task_id, simulation_id, report, seconds_limit
+            )
         elif sim_type == "fluka":
-            simulation_result = run_single_simulation_for_fluka(work_dir, task_id, simulation_id, report)
+            simulation_result = run_single_simulation_for_fluka(work_dir, task_id, simulation_id, report, seconds_limit)
         else:
             raise ValueError(f"Unknown simulator type: {sim_type}")
         if simulation_result.output_files:
@@ -111,14 +115,17 @@ def run_simulation(
             "logfiles": logfiles,
             "stdout": simulation_result.command_stdout,
             "stderr": simulation_result.command_stderr,
-            "final_update": {"task_state": EntityState.FAILED.value, "end_time": datetime.utcnow().isoformat(sep=" ")},
+            "final_update": {
+                "task_state": EntityState.FAILED.value,
+                "end_time": datetime.utcnow().isoformat(sep=" ", timespec="microseconds"),
+            },
         }
     # the monitor may have missed the last lines of the log, so the final state comes with the result
     return {
         "result_key": key,
         "final_update": {
             "task_state": EntityState.COMPLETED.value,
-            "end_time": datetime.utcnow().isoformat(sep=" "),
+            "end_time": datetime.utcnow().isoformat(sep=" ", timespec="microseconds"),
             "simulated_primaries": simulation_result.requested_primaries,
             "requested_primaries": simulation_result.requested_primaries,
         },
@@ -126,7 +133,11 @@ def run_simulation(
 
 
 def run_single_simulation_for_shieldhit(
-    work_dir: Path, task_id: int, simulation_id: int, report: Callable[[dict], None]
+    work_dir: Path,
+    task_id: int,
+    simulation_id: int,
+    report: Callable[[dict], None],
+    seconds_limit: Optional[float] = None,
 ) -> SimulationTaskResult:
     """Function running single simulation for shieldhit"""
     command_as_list = command_to_run_shieldhit(dir_path=work_dir, task_id=task_id)
@@ -138,7 +149,7 @@ def run_single_simulation_for_shieldhit(
     )
     try:
         process_exit_success, command_stdout, command_stderr = execute_simulation_subprocess(
-            dir_path=work_dir, command_as_list=command_as_list
+            dir_path=work_dir, command_as_list=command_as_list, seconds_limit=seconds_limit
         )
     finally:
         event.set()
@@ -162,7 +173,11 @@ def run_single_simulation_for_shieldhit(
 
 
 def run_single_simulation_for_fluka(
-    work_dir: Path, task_id: int, simulation_id: int, report: Callable[[dict], None]
+    work_dir: Path,
+    task_id: int,
+    simulation_id: int,
+    report: Callable[[dict], None],
+    seconds_limit: Optional[float] = None,
 ) -> SimulationTaskResult:
     """Function running single simulation for fluka"""
     command_as_list = command_to_run_fluka(dir_path=work_dir, task_id=task_id)
@@ -174,7 +189,7 @@ def run_single_simulation_for_fluka(
     )
     try:
         process_exit_success, command_stdout, command_stderr = execute_simulation_subprocess(
-            dir_path=work_dir, command_as_list=command_as_list
+            dir_path=work_dir, command_as_list=command_as_list, seconds_limit=seconds_limit
         )
     finally:
         event.set()
@@ -220,7 +235,9 @@ def start_monitor(target: Callable, event: threading.Event, **kwargs) -> threadi
     return thread
 
 
-@lru_cache(maxsize=1)
+# one Flask app, with its database connection pool, per process: a Ray worker process runs many merges and cleanups,
+# and an app made for each would open a new pool every time
+@cache
 def backend_app():
     """The backend's app in this process, for its database and storage"""
     return create_app()
@@ -342,7 +359,10 @@ def merge_and_store(simulation_id: int, keys: list[str]) -> bool:
                 return False
             # the database points at them now
             writer.written = []
-            update_dict = {"job_state": EntityState.COMPLETED.value, "end_time": datetime.utcnow().isoformat(sep=" ")}
+            update_dict = {
+                "job_state": EntityState.COMPLETED.value,
+                "end_time": datetime.utcnow().isoformat(sep=" ", timespec="microseconds"),
+            }
             update_simulation_state(simulation, update_dict)
             return True
         except BaseException:

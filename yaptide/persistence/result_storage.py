@@ -229,14 +229,33 @@ def stored_simulations() -> set[int]:
 WORK_EXPIRY_DAYS = 2
 
 
+WORK_EXPIRY_RULE_ID = "work"
+
+
 def expire_objects() -> None:
-    """Has the storage itself remove what is left under WORK_PREFIX, as a backstop to the engine's deletes; sets
-    every lifecycle rule of the bucket at once (a call replaces them all), so repeating it changes nothing
+    """Has the storage itself remove what is left under WORK_PREFIX, as a backstop to the engine's deletes; repeating
+    it changes nothing
+
+    A call sets all lifecycle rules of the bucket at once, so the bucket's other rules (e.g. an administrator's) are
+    read first and written back with this one.
     """
-    rules = [
-        {"ID": "work", "Filter": {"Prefix": WORK_PREFIX}, "Expiration": {"Days": WORK_EXPIRY_DAYS}, "Status": "Enabled"}
-    ]
-    _internal().put_bucket_lifecycle_configuration(Bucket=bucket(), LifecycleConfiguration={"Rules": rules})
+    client = _internal()
+    try:
+        rules = client.get_bucket_lifecycle_configuration(Bucket=bucket())["Rules"]
+    except ClientError as error:
+        if error.response.get("Error", {}).get("Code") != "NoSuchLifecycleConfiguration":
+            raise
+        rules = []
+    rules = [rule for rule in rules if rule.get("ID") != WORK_EXPIRY_RULE_ID]
+    rules.append(
+        {
+            "ID": WORK_EXPIRY_RULE_ID,
+            "Filter": {"Prefix": WORK_PREFIX},
+            "Expiration": {"Days": WORK_EXPIRY_DAYS},
+            "Status": "Enabled",
+        }
+    )
+    client.put_bucket_lifecycle_configuration(Bucket=bucket(), LifecycleConfiguration={"Rules": rules})
 
 
 def work_prefix(sim_id: int) -> str:
