@@ -317,6 +317,6 @@ def test_the_expiry_of_task_results_keeps_the_buckets_other_rules():
         rules = client.get_bucket_lifecycle_configuration(Bucket=result_storage.bucket())["Rules"]
     finally:
         client.delete_bucket_lifecycle(Bucket=result_storage.bucket())
-    assert sorted(rule["ID"] for rule in rules) == ["admin", "work"]
-    work = next(rule for rule in rules if rule["ID"] == "work")
-    assert work["Expiration"]["Days"] == result_storage.WORK_EXPIRY_DAYS
+    by_id = {rule["ID"]: rule for rule in rules}
+    assert sorted(by_id) == ["admin", "work"]
+    assert by_id["work"]["Expiration"]["Days"] == result_storage.WORK_EXPIRY_DAYS
