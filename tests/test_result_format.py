@@ -50,3 +50,31 @@ def test_uncompressed_stays_raw(monkeypatch: pytest.MonkeyPatch):
 
     assert inner_codecs(files) == [result_format.BYTES_CODEC]
     assert result_format.read_page(files) == (PAGE, VALUES)
+
+
+def test_error_is_a_second_array():
+    """A page with an error has the error's objects under error/, a Zarr array of its own; both name the error's kind,
+    and the error reads back the same
+    """
+    error = [value / 10 for value in VALUES]
+
+    files = result_format.page_files(PAGE, VALUES, error=error, error_type="stderr")
+
+    assert set(files) == set(result_format.FILES + result_format.ERROR_FILES)
+    assert json.loads(files[result_format.METADATA_FILE])["attributes"]["yaptide_error"] == "stderr"
+    error_meta = json.loads(files[result_format.ERROR_PREFIX + result_format.METADATA_FILE])
+    assert error_meta["attributes"] == {"yaptide_error": "stderr"}
+    assert error_meta["shape"] == [len(VALUES)]
+    assert result_format.read_page(files) == (PAGE, VALUES)
+    kind, values = result_format.read_error(files)
+    assert kind == "stderr"
+    assert values == [float(result_format.float32_values(result_format.float32_bytes([v]))[0]) for v in error]
+
+
+def test_page_without_error():
+    """A page without an error has its two objects only, as before"""
+    files = result_format.page_files(PAGE, VALUES)
+
+    assert set(files) == set(result_format.FILES)
+    assert "yaptide_error" not in json.loads(files[result_format.METADATA_FILE])["attributes"]
+    assert result_format.read_error(files) is None

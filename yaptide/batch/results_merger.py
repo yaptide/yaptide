@@ -7,7 +7,7 @@ once; each merged estimator is written as pages (result_format) and dropped befo
     python3 results_merger.py --output_dir OUT 'workspaces/task_*/*.bdo'
 
 writes OUT/<estimator>/<page number>/<the page's objects> and OUT/results.json: the primaries merged and, for every
-estimator, its metadata and the size and MD5 of each object of its pages.
+estimator, its metadata and the size and MD5 of each object of its pages (an averaged page's error among them).
 """
 
 import argparse
@@ -43,6 +43,9 @@ MANIFEST = "results.json"
 # estimator fields that are not its metadata, and page fields that are not the page's (as pymchelper's JsonWriter)
 NOT_ESTIMATOR_METADATA = {"data", "data_raw", "error", "error_raw", "counter", "pages", "x", "y", "z"}
 NOT_PAGE_METADATA = {"data_raw", "error_raw", "estimator", "diff_axis1", "diff_axis2"}
+# the error stored with an averaged page: the standard error of its mean ("stderr", as pymchelper's convertmc gives
+# by default), or the standard deviation of the tasks' values ("stddev"); weighted by the tasks' primaries
+ERROR_TYPE = "stderr"
 
 
 def collect_garbage() -> None:
@@ -189,13 +192,30 @@ def aggregate_files(files: List[str]) -> Optional[Tuple[Estimator, List[Aggregat
     return result, aggregators
 
 
+def page_error(aggregator: Aggregator, files: int) -> Optional[np.ndarray]:
+    """The error of a page merged from files task files: ERROR_TYPE for an averaged page of more than one task, as
+    float32; None for a page of one task (no spread), for a page summed, concatenated or not aggregated, and where the
+    tasks' primaries leave the spread undefined (a task of 0 primaries adds nothing)
+    """
+    if files < 2 or not isinstance(aggregator, WeightedStatsAggregator):
+        return None
+    with np.errstate(divide="ignore", invalid="ignore"):
+        error = aggregator.error(error_type=ERROR_TYPE)
+    if error is None:
+        return None
+    error = np.asarray(error, dtype=np.float32)
+    if not np.isfinite(error).all():
+        return None
+    return error
+
+
 def merge_estimator_files(files: List[str]) -> Optional[Estimator]:
     """Merges one estimator's task files, reading one file at a time: each page aggregated by its normalisation with
     pymchelper's aggregators, averages weighted by primaries. None when the estimator has no pages but phase-space
     dumps.
 
-    The pages hold the merged values only: the variance of averaged pages is computed (WeightedStatsAggregator), but
-    not stored yet (yaptide/yaptide#1729).
+    Each page holds its merged values (data_raw) and, for an averaged page of more than one task, their error
+    (error_raw, see page_error); other pages have error_raw None.
     """
     aggregated = aggregate_files(files)
     if aggregated is None:
@@ -203,6 +223,7 @@ def merge_estimator_files(files: List[str]) -> Optional[Estimator]:
     result, aggregators = aggregated
     for page, aggregator in zip(result.pages, aggregators, strict=True):
         page.data_raw = aggregator.data
+        page.error_raw = page_error(aggregator, len(files))
     return result
 
 
@@ -240,9 +261,17 @@ def page_values(page: Page) -> np.ndarray:
     return np.ravel(page.data_raw)
 
 
-def write_estimator(
-    name: str, files: List[str], store: Callable[[str, int, dict, np.ndarray], dict]
-) -> Optional[Tuple[dict, int]]:
+def page_error_values(page: Page) -> Optional[np.ndarray]:
+    """A page's error, flat, in the order of its values; None for a page without one"""
+    error = getattr(page, "error_raw", None)
+    return None if error is None else np.ravel(error)
+
+
+# store(estimator name, page number, page without values, values, error or None): the page's entry
+Store = Callable[[str, int, dict, np.ndarray, Optional[np.ndarray]], dict]
+
+
+def write_estimator(name: str, files: List[str], store: Store) -> Optional[Tuple[dict, int]]:
     """Merges one estimator's task files and hands its pages to store; returns the estimator's entry and its primaries,
     None when it has no pages. A function of its own, so that the estimator can go before the next one is merged
     """
@@ -254,15 +283,16 @@ def write_estimator(
     for page in estimator.pages:
         page_dict = page_without_values(estimator, page)
         number = int(page_dict["metadata"].get("page_number", len(entries)))
-        entries.append(store(name, number, page_dict, page_values(page)))
+        entries.append(store(name, number, page_dict, page_values(page), page_error_values(page)))
     entry = {"name": name, "metadata": estimator_metadata(estimator), "pages": entries}
     return entry, int(estimator.number_of_primaries)
 
 
-def write_pages(files: List[str], store: Callable[[str, int, dict, np.ndarray], dict]) -> Tuple[List[dict], int]:
+def write_pages(files: List[str], store: Store) -> Tuple[List[dict], int]:
     """Merges the result files (SHIELD-HIT12A .bdo, FLUKA *_fort.*) and hands every page to store(estimator name, page
-    number, page without values, values), one estimator at a time, by name; returns the estimators (name, metadata and
-    what store returned for each page) and the primaries merged
+    number, page without values, values, error), one estimator at a time, by name; returns the estimators (name,
+    metadata and what store returned for each page) and the primaries merged. The error is None for a page without one
+    (page_error).
     """
     estimators, primaries = [], 0
     for name, group in sorted(group_input_files(sorted(files)).items()):
@@ -277,11 +307,11 @@ def write_pages(files: List[str], store: Callable[[str, int, dict, np.ndarray], 
 def write_directory(files: List[str], output_dir: Path, compress: bool = True) -> dict:
     """Merges the result files into pages in output_dir and writes its manifest; returns the manifest"""
 
-    def store(name: str, number: int, page: dict, values: np.ndarray) -> dict:
-        """Writes a page's objects into the directory; the page's entry of the manifest"""
+    def store(name: str, number: int, page: dict, values: np.ndarray, error: Optional[np.ndarray] = None) -> dict:
+        """Writes a page's objects (its error's too) into the directory; the page's entry of the manifest"""
         page_dir = output_dir / name / str(number)
         objects = {}
-        for object_name, body in result_format.page_files(page, values, compress).items():
+        for object_name, body in result_format.page_files(page, values, compress, error, ERROR_TYPE).items():
             path = page_dir / object_name
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(body)
