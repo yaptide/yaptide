@@ -20,7 +20,7 @@ pytestmark = pytest.mark.skipif(not URI.startswith("postgresql"), reason="the mi
 
 # the revision before the data migrations, and the latest one
 BEFORE_DATA_MIGRATIONS = "4027fc5cbcb1"
-LATEST = "9e2b41c7d5a3"
+LATEST = "7c4e1a9d2b6f"
 
 
 @pytest.fixture
@@ -60,9 +60,11 @@ def test_every_migration_goes_up_and_down(app):
     flask_migrate.upgrade()
     created = tables()
     assert {"Estimator", "Page", "PageObject", "Simulation", "User"} <= set(created)
+    assert query("SELECT tgname FROM pg_trigger WHERE NOT tgisinternal") == [("simulation_engine_events",)]
 
     flask_migrate.downgrade(revision="base")
     assert tables() == []
+    assert query("SELECT proname FROM pg_proc WHERE proname = 'notify_engine'") == []
 
     flask_migrate.upgrade()
     assert tables() == created

@@ -7,7 +7,6 @@ from flask_restful import Resource
 from marshmallow import Schema, fields, ValidationError
 from sqlalchemy import asc, desc
 
-from yaptide.persistence import result_storage
 from yaptide.persistence.models import SimulationModel, UserModel
 from yaptide.routes.utils.decorators import requires_auth
 from yaptide.routes.utils.response_templates import error_validation_response, yaptide_response
@@ -126,21 +125,22 @@ class UserSimulations(Resource):
             )
 
         # Simulation has to be completed/cancelled before deleting it.
-        if simulation.job_state in (EntityState.UNKNOWN.value, EntityState.PENDING.value, EntityState.RUNNING.value):
+        # a merge still running would store pages after the engine removed the others
+        if simulation.job_state in (
+            EntityState.UNKNOWN.value,
+            EntityState.PENDING.value,
+            EntityState.RUNNING.value,
+            EntityState.MERGING_QUEUED.value,
+            EntityState.MERGING_RUNNING.value,
+        ):
             return yaptide_response(
                 message=f"""Simulation with job_id={job_id} is currently running.
                   Please cancel simulation or wait for it to finish""",
                 code=403,
             )
 
-        sim_id = simulation.id
+        # its objects in storage the engine removes afterwards, told by the database (yaptide/persistence/models.py)
         delete_object_from_db(simulation)
-        # its result pages in object storage, after the database no longer points at them: a failure leaves objects
-        # nobody reads, never a simulation with its results gone
-        try:
-            result_storage.delete_simulation(sim_id)
-        except Exception:  # skipcq: PYL-W0703
-            logging.exception("Removing the stored results of deleted simulation %d failed", sim_id)
         return yaptide_response(message=f"Simulation with job_id={job_id} successfully deleted from database", code=200)
 
 

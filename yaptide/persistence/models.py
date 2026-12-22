@@ -6,7 +6,7 @@ import json
 from datetime import datetime
 
 import flask_migrate
-from sqlalchemy import Column, UniqueConstraint, inspect
+from sqlalchemy import DDL, Column, UniqueConstraint, event, inspect
 from sqlalchemy.orm import relationship
 from sqlalchemy.sql.functions import now
 from werkzeug.security import check_password_hash, generate_password_hash
@@ -128,6 +128,40 @@ class SimulationModel(db.Model):
             self.end_time = datetime.strptime(update_dict["end_time"], "%Y-%m-%d %H:%M:%S.%f")
             db_commit_required = True
         return db_commit_required
+
+
+# Postgres tells the engine (yaptide/engine/engine.py) about the direct simulations it has to start or stop: every
+# change, from any route, script or psql, sends the event when its transaction commits. A deleted simulation of any
+# platform sends one too, the engine removes its objects in storage. The migration 7c4e1a9d2b6f creates the same for
+# databases created before.
+ENGINE_CHANNEL = "yaptide_engine"
+NOTIFY_ENGINE_FUNCTION = DDL("""
+CREATE OR REPLACE FUNCTION notify_engine() RETURNS trigger AS $$
+BEGIN
+    IF TG_OP = 'DELETE' THEN
+        PERFORM pg_notify(
+            'yaptide_engine',
+            json_build_object('simulation', OLD.id, 'platform', OLD.platform, 'event', 'DELETED')::text
+        );
+        RETURN OLD;
+    END IF;
+    IF NEW.platform = 'DIRECT' AND NEW.job_state IN ('PENDING', 'CANCELED') THEN
+        PERFORM pg_notify(
+            'yaptide_engine',
+            json_build_object('simulation', NEW.id, 'platform', NEW.platform, 'event', NEW.job_state)::text
+        );
+    END IF;
+    RETURN NEW;
+END
+$$ LANGUAGE plpgsql
+""")
+NOTIFY_ENGINE_TRIGGER = DDL("""
+CREATE OR REPLACE TRIGGER simulation_engine_events AFTER INSERT OR UPDATE OF job_state OR DELETE ON "Simulation"
+FOR EACH ROW EXECUTE FUNCTION notify_engine()
+""")
+NOTIFY_STATEMENTS = (NOTIFY_ENGINE_FUNCTION, NOTIFY_ENGINE_TRIGGER)
+for statement in NOTIFY_STATEMENTS:
+    event.listen(SimulationModel.__table__, "after_create", statement.execute_if(dialect="postgresql"))
 
 
 class CelerySimulationModel(SimulationModel):
@@ -427,4 +461,10 @@ def prepare_database():
         flask_migrate.upgrade()
     else:
         db.create_all()
+        if db.engine.dialect.name == "postgresql":
+            # create_all skips existing tables, and with them their after_create triggers; the stamp below skips
+            # their migrations, so a database whose tables were only ever created from the models gets them here
+            with db.engine.begin() as connection:
+                for notify_statement in NOTIFY_STATEMENTS:
+                    connection.execute(notify_statement)
         flask_migrate.stamp()

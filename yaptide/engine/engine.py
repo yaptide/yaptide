@@ -3,11 +3,14 @@
 Flask only stores simulations in the database. The engine starts the pending ones, runs their tasks on Ray,
 writes their progress and results to the database itself and stops the ones cancelled there.
 
-It acts on events, handled one at a time from one queue: Ray sends one when a task or merge finishes, or when a task
-reports a new state. What changes in the database (a simulation stored, cancelled or deleted) the engine finds by
-sweeping through it twice a second.
+It acts on events, handled one at a time from one queue. Postgres sends one when a direct simulation is stored or
+cancelled, or any simulation is deleted (the trigger in yaptide/persistence/models.py), to a thread listening on a
+connection of its own. Ray sends one when a task or merge finishes, or when a task reports a new state. A sweep
+through the database catches up with what no event brought: at start, after every (re)connection of the listener and
+after a failed step.
 """
 
+import json
 import logging
 import os
 import queue
@@ -31,7 +34,7 @@ from yaptide.engine.simulation import (
     run_simulation,
 )
 from yaptide.persistence import result_storage
-from yaptide.persistence.database import db
+from yaptide.persistence.database import db, listen_to
 from yaptide.persistence.db_methods import (
     DATABASE_FAILURES,
     add_object_to_db,
@@ -39,16 +42,15 @@ from yaptide.persistence.db_methods import (
     update_simulation_state,
 )
 from yaptide.persistence.models import (
+    ENGINE_CHANNEL,
     CelerySimulationModel,
     LogfilesModel,
     SimulationModel,
     TaskModel,
 )
 from yaptide.routes.utils.utils import FINAL_STATES, update_state_from_tasks
-from yaptide.utils.enums import EntityState
+from yaptide.utils.enums import EntityState, PlatformType
 
-# how often the engine looks in the database for simulations to start and stop (two small queries)
-SWEEP_SECONDS = 0.5
 # progress is saved in batches, not for every line the simulators log
 PROGRESS_SECONDS = 1
 # a new task state saves the progress at once, but not more often than this: many short tasks change states often
@@ -155,12 +157,12 @@ def deleted_for_good(simulation_id: int) -> bool:
 # engine's) loses nothing: the engine's next look for orphans finds the objects again
 @ray.remote(num_cpus=0, max_restarts=-1)
 class StorageCleaner:
-    """Removes what the tasks of deleted simulations left in storage, so the engine does not wait for it"""
+    """Removes the objects of deleted simulations in storage, so the engine does not wait for it"""
 
     @staticmethod
-    def delete(simulation_id: int) -> None:
-        """Removes what the tasks of a deleted simulation stored (never its result pages); checks the database again
-        first, the call may have waited long behind others
+    def delete(simulation_id: int, pages: bool) -> None:
+        """Removes what the tasks of a deleted simulation stored, its result pages too when pages is set; checks the
+        database again first, the call may have waited long behind others
         """
         with backend_app().app_context():
             try:
@@ -169,7 +171,7 @@ class StorageCleaner:
                     return
             finally:
                 db.session.remove()
-        result_storage.delete_simulation(simulation_id, pages=False)
+        result_storage.delete_simulation(simulation_id, pages=pages)
 
 
 @dataclass
@@ -200,40 +202,45 @@ class Engine:
         """Engine with nothing running yet"""
         self.inbox = ProgressInbox.remote()
         self.cleaner = StorageCleaner.remote()
-        # deleted simulations whose objects the cleaner removes: simulation id -> the removal's ref
-        self.removing: dict[int, ray.ObjectRef] = {}
+        # deleted simulations whose objects the cleaner removes: (simulation id, with pages) -> the removal's ref
+        self.removing: dict[tuple[int, bool], ray.ObjectRef] = {}
         self.running: dict[int, Running] = {}
         self.progress_saved = 0.0
         # whether a NEW_STATE event will come; not while saves are throttled (the next round of progress re-arms it)
         self.inbox_watched = False
-        # (event, simulation id): FINISHED and NEW_STATE from Ray, SWEEP
+        # (event, simulation id, platform): PENDING, CANCELED and DELETED from Postgres, FINISHED and NEW_STATE
+        # from Ray, SWEEP from the listener when it (re)connects
         self.events: queue.Queue = queue.Queue()
+        # a step failed: what it missed is caught by a sweep, once (many failed events need one sweep)
+        self.sweep_due = True
 
-    def run(self) -> None:
-        """Handles events as they come, sweeps the database twice a second, saves progress every second while
-        simulations run and at once when a task changes its state, until failing for a minute (waits out the
-        database being out of reach, however long)
+    def run(self, listener: Optional[threading.Thread] = None) -> None:
+        """Handles events as they come, saves progress every second while simulations run and at once when a task
+        changes its state, until failing for a minute (waits out the database being out of reach, however long)
+
+        A listener thread that died would leave the engine without the database's events, so the engine stops with it.
         """
         self.recover()
         self.watch_inbox()
-        last_sweep = float("-inf")
         last_progress = time.monotonic()
         last_orphan_sweep = float("-inf")
         failing_since = None
         database_retry = 0.0
         while True:
             try:
-                event = self.events.get(timeout=SWEEP_SECONDS)
+                event = self.events.get(timeout=PROGRESS_SECONDS)
             except queue.Empty:
                 event = None
             try:
+                if self.sweep_due:
+                    self.sweep_due = False
+                    self.sweep()
                 if event:
                     self.handle(*event)
-                if time.monotonic() - last_sweep >= SWEEP_SECONDS:
-                    last_sweep = time.monotonic()
-                    self.sweep()
                 if time.monotonic() - last_progress >= PROGRESS_SECONDS:
                     last_progress = time.monotonic()
+                    if listener and not listener.is_alive():
+                        raise SystemExit("the thread listening for database events died")
                     # what tasks of stopped simulations report is dropped anyway, so it can wait in the inbox
                     if self.running:
                         self.save_progress()
@@ -244,28 +251,36 @@ class Engine:
                 database_retry = 0.0
             except DATABASE_FAILURES as error:
                 # the tasks run on meanwhile; what the failed step missed is caught by a sweep once it is back
+                self.sweep_due = True
                 database_retry = min(max(2 * database_retry, DATABASE_RETRY_SECONDS), DATABASE_RETRY_MAX_SECONDS)
                 if database_retry == DATABASE_RETRY_SECONDS:
                     logging.exception("Handling %s failed, the database is out of reach", event)
                 else:
                     logging.warning("The database is still out of reach (%s), next try in %g s", error, database_retry)
                 time.sleep(database_retry)
-                last_sweep = float("-inf")
             except Exception:  # skipcq: PYL-W0703
                 logging.exception("Handling %s failed", event)
+                self.sweep_due = True
                 failing_since = failing_since or time.monotonic()
                 if time.monotonic() - failing_since > GIVE_UP_SECONDS:
                     raise
-                # what the failed step missed is caught by the next sweep
                 time.sleep(1)
-                last_sweep = float("-inf")
             finally:
                 db.session.remove()
 
-    def handle(self, event: str, simulation_id: Optional[int]) -> None:
-        """Acts on one event"""
+    def handle(self, event: str, simulation_id: Optional[int], platform: Optional[str] = None) -> None:
+        """Acts on one event; the platform comes with the database's events"""
         if event == "SWEEP":
             self.sweep()
+        elif platform not in (None, PlatformType.DIRECT.value):
+            # HPC simulations are not the engine's yet, only the objects of deleted ones (below)
+            pass
+        elif event == EntityState.PENDING.value:
+            simulation = db.session.get(CelerySimulationModel, simulation_id)
+            if simulation and simulation.job_state == EntityState.PENDING.value and simulation_id not in self.running:
+                self.start_guarded(simulation)
+        elif event in (EntityState.CANCELED.value, "DELETED"):
+            self.stop(simulation_id)
         elif event == "NEW_STATE":
             self.inbox_watched = False
             # otherwise the next round of progress saves it, within a second, and watches the inbox again: watched now,
@@ -276,25 +291,30 @@ class Engine:
             running = self.running[simulation_id]
             ready, _ = ray.wait(running.refs(), num_returns=len(running.refs()), timeout=0)
             self.collect_guarded(simulation_id, running, set(ready))
+        # after its tasks were stopped above
+        if event == "DELETED":
+            self.delete_stored({simulation_id}, pages=True)
 
-    def delete_stored(self, simulation_ids: set[int]) -> None:
-        """Has the cleaner remove what the tasks of the simulations not in the database stored, each simulation once
-        at a time; reports the removals that ended with an error
+    def delete_stored(self, simulation_ids: set[int], pages: bool) -> None:
+        """Has the cleaner remove the objects of the simulations not in the database, their result pages too when
+        pages is set (a delete event, never a guess), each simulation once at a time; reports the removals that ended
+        with an error
         """
-        for simulation_id, ref in list(self.removing.items()):
+        for removal, ref in list(self.removing.items()):
             if ray.wait([ref], timeout=0)[0]:
-                del self.removing[simulation_id]
+                del self.removing[removal]
                 try:
                     ray.get(ref)
                 except Exception:  # skipcq: PYL-W0703
-                    logging.exception("Removing the objects of deleted simulation %d failed", simulation_id)
-        wanted = simulation_ids - set(self.removing)
+                    logging.exception("Removing the objects of deleted simulation %d failed", removal[0])
+        wanted = {simulation_id for simulation_id in simulation_ids if (simulation_id, pages) not in self.removing}
         existing = db.session.query(SimulationModel.id).filter(SimulationModel.id.in_(wanted))
         for simulation_id in sorted(wanted - {simulation_id for (simulation_id,) in existing}):
-            self.removing[simulation_id] = self.cleaner.delete.remote(simulation_id)
+            self.removing[(simulation_id, pages)] = self.cleaner.delete.remote(simulation_id, pages)
 
     def delete_orphans(self) -> None:
-        """Removes what tasks left in storage (never result pages) of simulations no longer in the database
+        """Removes what tasks left in storage (never result pages) of simulations no longer in the database, e.g. ones
+        whose delete event came while nobody listened
 
         Only of ids below the newest simulation's: an engine given an empty database, or one restored from an older
         backup, must not empty the storage (the cleaner checks again).
@@ -305,10 +325,10 @@ class Engine:
             logging.exception("Looking for objects of deleted simulations failed, trying again later")
             return
         newest = db.session.query(func.max(SimulationModel.id)).scalar() or 0
-        self.delete_stored({simulation_id for simulation_id in stored if simulation_id < newest})
+        self.delete_stored({simulation_id for simulation_id in stored if simulation_id < newest}, pages=False)
 
     def watch(self, ref, simulation_id: Optional[int], event: str = "FINISHED") -> None:
-        """Ray puts an event into the queue when the task or merge finishes"""
+        """Ray puts an event into the queue when the task or merge finishes (from a thread of its own)"""
         ref.future().add_done_callback(lambda _: self.events.put((event, simulation_id)))
 
     def watch_inbox(self) -> None:
@@ -320,7 +340,7 @@ class Engine:
 
     def recover(self) -> None:
         """Simulations running when the engine stopped lost their tasks with it and fail; pending ones are started by
-        the first sweep
+        the first sweep, which run does before anything else
         """
         try:
             result_storage.expire_objects()
@@ -538,12 +558,31 @@ class Engine:
         self.stop(simulation_id)
 
 
+def listen(database_uri: str, events: queue.Queue) -> None:
+    """Puts the database's events for the engine into the queue, and a sweep after every (re)connection, which
+    catches what was committed while nobody listened
+    """
+
+    def notified(payload: str) -> None:
+        """Queues one event"""
+        event = json.loads(payload)
+        events.put((event["event"], event["simulation"], event.get("platform")))
+
+    listen_to(database_uri, ENGINE_CHANNEL, lambda: events.put(("SWEEP", None)), notified)
+
+
 def main() -> None:
     """Runs the engine on the Ray cluster started next to it, until it fails for about a minute"""
     logging.basicConfig(level=os.environ.get("LOG_LEVEL_ROOT", "INFO"))
     ray.init(address="auto")
-    with backend_app().app_context():
-        Engine().run()
+    app = backend_app()
+    with app.app_context():
+        engine = Engine()
+        listener = threading.Thread(
+            target=listen, args=(app.config["SQLALCHEMY_DATABASE_URI"], engine.events), daemon=True
+        )
+        listener.start()
+        engine.run(listener)
 
 
 if __name__ == "__main__":
