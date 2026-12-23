@@ -20,7 +20,7 @@ pytestmark = pytest.mark.skipif(not URI.startswith("postgresql"), reason="the mi
 
 # the revision before the data migrations, and the latest one
 BEFORE_DATA_MIGRATIONS = "4027fc5cbcb1"
-LATEST = "9e2b41c7d5a3"
+LATEST = "7c4e1a9d2b6f"
 
 
 @pytest.fixture
@@ -59,10 +59,12 @@ def test_every_migration_goes_up_and_down(app):
     """From an empty database to the latest revision, back to nothing, and up again"""
     flask_migrate.upgrade()
     created = tables()
-    assert {"Estimator", "Page", "PageObject", "Simulation", "User"} <= set(created)
+    assert {"DeletedSimulation", "Estimator", "Page", "PageObject", "Simulation", "User"} <= set(created)
+    assert query("SELECT tgname FROM pg_trigger WHERE NOT tgisinternal") == [("simulation_engine_events",)]
 
     flask_migrate.downgrade(revision="base")
     assert tables() == []
+    assert query("SELECT proname FROM pg_proc WHERE proname = 'notify_engine'") == []
 
     flask_migrate.upgrade()
     assert tables() == created
@@ -130,6 +132,24 @@ def test_downgrade_keeps_pages_in_object_storage(app):
     assert "PageObject" in tables()
     with engine().begin() as connection:
         connection.execute(text('DELETE FROM "PageObject"'))
+
+
+def test_migrated_database_records_deleted_simulations(app):
+    """The trigger of the migration, not only the one of the models, records a delete for the engine"""
+    flask_migrate.upgrade()
+    with engine().begin() as connection:
+        connection.execute(text("""INSERT INTO "User" (id, username, auth_provider) VALUES (1, 'u', 'YaptideUser')"""))
+        connection.execute(
+            text(
+                """INSERT INTO "Simulation" (id, job_id, user_id, start_time, title, platform, input_type, sim_type,
+                job_state) VALUES (7, 'j', 1, now(), 't', 'BATCH', 'FILES', 'shieldhit', 'MERGING_RUNNING')"""
+            )
+        )
+        connection.execute(text('DELETE FROM "Simulation"'))
+
+    assert query('SELECT simulation_id FROM "DeletedSimulation"') == [(7,)]
+    with engine().begin() as connection:
+        connection.execute(text('DELETE FROM "DeletedSimulation"'))
 
 
 def test_prepare_database_migrates_or_creates(app):

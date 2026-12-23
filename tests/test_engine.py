@@ -19,8 +19,11 @@ from yaptide.engine.simulation import WORK_DIR_PREFIX, backend_app
 from yaptide.persistence import result_storage
 from yaptide.persistence.database import db
 from yaptide.persistence.models import (
+    BatchSimulationModel,
     CelerySimulationModel,
     CeleryTaskModel,
+    ClusterModel,
+    DeletedSimulationModel,
     EstimatorModel,
     LogfilesModel,
     PageModel,
@@ -112,7 +115,7 @@ def submit(client, beam: str, ntasks: int = 2) -> int:
 
 
 def run_until(engine: Engine, condition, timeout: float = 60) -> None:
-    """Sweeps until the condition holds, as the engine does twice a second"""
+    """Sweeps until the condition holds, as the engine does when it misses events (SQLite sends none)"""
     deadline = time.time() + timeout
     while time.time() < deadline:
         engine.sweep()
@@ -576,18 +579,18 @@ def test_objects_of_deleted_simulations_are_removed_in_the_background(client, en
     db.session.delete(db.session.get(SimulationModel, deleted))
     db.session.commit()
     engine.cleaner = mock.Mock()
-    engine.cleaner.delete.remote.side_effect = lambda sim_id: ray.put(None)
+    engine.cleaner.delete.remote.side_effect = lambda sim_id, pages: ray.put(None)
     monkeypatch.setattr(engine_module.result_storage, "stored_simulations", lambda: {kept, deleted, newest + 1})
     finished = []
     monkeypatch.setattr(engine_module.ray, "wait", lambda refs, timeout: (refs, []) if finished else ([], refs))
 
     engine.delete_orphans()
     engine.delete_orphans()
-    assert engine.cleaner.delete.remote.call_args_list == [mock.call(deleted)]
+    assert engine.cleaner.delete.remote.call_args_list == [mock.call(deleted, False)]
 
     finished.append(deleted)
     engine.delete_orphans()  # the storage still lists it: removed again
-    assert engine.cleaner.delete.remote.call_args_list == [mock.call(deleted)] * 2
+    assert engine.cleaner.delete.remote.call_args_list == [mock.call(deleted, False)] * 2
 
 
 def test_objects_are_removed_only_of_ids_no_new_simulation_can_get(client, monkeypatch):
@@ -604,9 +607,9 @@ def test_objects_are_removed_only_of_ids_no_new_simulation_can_get(client, monke
         db.session.delete(db.session.get(SimulationModel, simulation_id))
     db.session.commit()
 
-    cleaner.delete(second)  # still in the database
-    cleaner.delete(newest)  # SQLite gives the highest id again
-    cleaner.delete(first)
+    cleaner.delete(second, True)  # still in the database
+    cleaner.delete(newest, True)  # SQLite gives the highest id again
+    cleaner.delete(first, False)
     assert removed == [((first,), {"pages": False})]
 
 
@@ -621,22 +624,258 @@ def test_failed_listing_of_stored_simulations_does_not_stop_the_engine(client, e
 
 
 def test_lost_simulations_fail_and_pending_ones_start_when_the_engine_runs(client, monkeypatch):
-    """Engine.run itself: recovers, then sweeps; it gives up once it failed for a while"""
+    """Engine.run itself: recovers, sweeps once, then Ray's events complete the simulation without another sweep;
+    it gives up once it failed for a while
+    """
     simulation_id = submit(client, "regular run", ntasks=1)
     engine = Engine()
     monkeypatch.setattr(engine_module, "GIVE_UP_SECONDS", -1)
-    calls = []
-    original = engine.sweep
+    sweeps = []
+    original_sweep, original_handle = engine.sweep, engine.handle
 
-    def sweep_then_break() -> None:
-        """Sweeps until the simulation completed, then fails for good"""
-        original()
-        calls.append(1)
+    def counted_sweep() -> None:
+        """Counts the sweeps"""
+        sweeps.append(1)
+        original_sweep()
+
+    def handle_then_break(*event) -> None:
+        """Handles events until the simulation completed, then fails for good"""
+        original_handle(*event)
         if state(simulation_id) == EntityState.COMPLETED.value:
             raise RuntimeError("stop the test engine")
 
-    monkeypatch.setattr(engine, "sweep", sweep_then_break)
+    monkeypatch.setattr(engine, "sweep", counted_sweep)
+    monkeypatch.setattr(engine, "handle", handle_then_break)
     monkeypatch.setattr(engine_module.time, "sleep", lambda seconds: None)
     with pytest.raises(RuntimeError, match="stop the test engine"):
         engine.run()
-    assert len(calls) > 1
+    assert sweeps == [1]
+
+
+def test_events_alone_run_a_simulation(client, engine):
+    """The event Postgres sends on submit starts it, Ray's events of finished tasks and merge complete it"""
+    simulation_id = submit(client, "regular run")
+    engine.handle(EntityState.PENDING.value, simulation_id, "DIRECT")
+
+    run_events_until(engine, lambda: state(simulation_id) == EntityState.COMPLETED.value and not engine.running)
+
+    assert task_states(simulation_id) == [EntityState.COMPLETED.value] * 2
+
+
+def test_cancel_event_stops_the_simulation(client, engine, cluster):
+    """The event Postgres sends on cancel stops the tasks at once"""
+    simulation_id = submit(client, "FAKE_SLEEP")
+    engine.handle(EntityState.PENDING.value, simulation_id, "DIRECT")
+    run_events_until(engine, lambda: task_states(simulation_id) == [EntityState.RUNNING.value] * 2)
+
+    engine.handle(EntityState.CANCELED.value, simulation_id, "DIRECT")
+
+    assert not engine.running
+    assert not work_dirs(cluster)
+
+
+def test_pending_event_starts_a_simulation_once(client, engine, monkeypatch):
+    """An event repeated, or one for a simulation the sweep already started or that is gone, starts nothing"""
+    started = []
+
+    def start(simulation: CelerySimulationModel) -> None:
+        """Records the start, without running anything"""
+        started.append(simulation.id)
+        engine.running[simulation.id] = engine_module.Running(tasks={}, work_dirs={})
+
+    monkeypatch.setattr(engine, "start", start)
+    simulation_id = submit(client, "regular run")
+
+    engine.handle(EntityState.PENDING.value, simulation_id, "DIRECT")
+    engine.handle(EntityState.PENDING.value, simulation_id, "DIRECT")
+    engine.handle(EntityState.PENDING.value, simulation_id + 1, "DIRECT")
+
+    assert started == [simulation_id]
+    engine.running.clear()
+
+
+def test_delete_event_removes_the_objects_with_the_pages(client, engine, cluster):
+    """A deleted simulation of any platform has its objects removed, result pages too; a running one is stopped
+    first. Other events of HPC simulations are not the engine's yet
+    """
+    running = submit(client, "FAKE_SLEEP")
+    engine.handle(EntityState.PENDING.value, running, "DIRECT")
+    finished = stored_simulation("hpc")
+    engine.cleaner = mock.Mock()
+    engine.cleaner.delete.remote.side_effect = lambda sim_id, pages: ray.put(None)
+    for simulation_id in (running, finished):
+        db.session.delete(db.session.get(SimulationModel, simulation_id))
+    db.session.commit()
+
+    engine.handle(EntityState.PENDING.value, finished, "BATCH")
+    engine.handle(EntityState.CANCELED.value, finished, "BATCH")
+    engine.cleaner.delete.remote.assert_not_called()
+    engine.handle("DELETED", running, "DIRECT")
+    engine.handle("DELETED", finished, "BATCH")
+
+    assert not engine.running
+    assert not work_dirs(cluster)
+    assert engine.cleaner.delete.remote.call_args_list == [mock.call(running, True), mock.call(finished, True)]
+
+
+def test_the_cleaner_removes_the_pages_of_a_deleted_simulation(client, monkeypatch):
+    """Asked by a delete event, the cleaner removes the result pages too"""
+    simulation_id = stored_simulation("deleted")
+    stored_simulation("newest")
+    db.session.delete(db.session.get(SimulationModel, simulation_id))
+    db.session.commit()
+    removed = []
+    monkeypatch.setattr(
+        engine_module.result_storage, "delete_simulation", lambda *args, **kwargs: removed.append((args, kwargs))
+    )
+
+    engine_module.StorageCleaner.__ray_metadata__.modified_class.delete(simulation_id, True)
+
+    assert removed == [((simulation_id,), {"pages": True})]
+
+
+def test_a_failed_event_is_caught_up_by_a_sweep_before_the_next_event(client, monkeypatch):
+    """What a failed event missed (the database down) a sweep catches up with, before the next event is handled"""
+    engine = Engine()
+    monkeypatch.setattr(engine_module, "GIVE_UP_SECONDS", -1)
+    monkeypatch.setattr(engine_module.time, "sleep", lambda seconds: None)
+    monkeypatch.setattr(engine, "recover", lambda: None)
+    sweeps = []
+    handled = []
+
+    def sweep() -> None:
+        """Counts the sweeps; the second ends the test"""
+        sweeps.append(1)
+        if len(sweeps) == 2:
+            raise RuntimeError("stop the test engine")
+
+    def database_down(*event) -> None:
+        """Every event meets a database that is restarting"""
+        handled.append(event)
+        raise OperationalError("SELECT", {}, Exception("the database system is shutting down"))
+
+    monkeypatch.setattr(engine, "sweep", sweep)
+    monkeypatch.setattr(engine, "handle", database_down)
+    engine.sweep_due = False
+    for simulation_id in range(3):
+        engine.events.put(("FINISHED", simulation_id))
+    # the first event fails, a sweep, the second event fails, the sweep before the third ends the test
+    with pytest.raises(RuntimeError, match="stop the test engine"):
+        engine.run()
+    assert len(handled) == 2 and len(sweeps) == 2
+
+
+def test_engine_stops_when_its_listener_died(client, monkeypatch):
+    """Without the database's events the engine would start nothing, so it stops and its container restarts"""
+    engine = Engine()
+    monkeypatch.setattr(engine, "recover", lambda: None)
+    listener = mock.Mock()
+    listener.is_alive.return_value = False
+
+    with pytest.raises(SystemExit, match="listening"):
+        engine.run(listener)
+
+
+def recorded_deletes() -> list[int]:
+    """Deleted simulations whose objects are not removed yet, as the database recorded them"""
+    db.session.expire_all()
+    return [row.simulation_id for row in db.session.query(DeletedSimulationModel).order_by("simulation_id")]
+
+
+@ray.remote(num_cpus=0)
+def failing_removal() -> None:
+    """A removal the storage refused"""
+    raise RuntimeError("storage refused the delete")
+
+
+def test_a_deleted_simulation_is_forgotten_only_once_its_objects_are_removed(client, engine, monkeypatch):
+    """The database records every delete; the engine clears the record after the removal, a failed removal is
+    requested again by the next look
+    """
+    simulation_id = stored_simulation("deleted")
+    stored_simulation("newest")
+    db.session.delete(db.session.get(SimulationModel, simulation_id))
+    db.session.commit()
+    assert recorded_deletes() == [simulation_id]
+    removals = [failing_removal.remote(), ray.put(None)]
+    engine.cleaner = mock.Mock()
+    engine.cleaner.delete.remote.side_effect = lambda sim_id, pages: removals.pop(0)
+
+    engine.handle("DELETED", simulation_id, "DIRECT")
+    engine.handle(*engine.events.get(timeout=30))  # REMOVED, failed
+    assert recorded_deletes() == [simulation_id]
+    engine.remove_deleted()
+    engine.handle(*engine.events.get(timeout=30))  # REMOVED
+
+    assert engine.cleaner.delete.remote.call_args_list == [mock.call(simulation_id, True)] * 2
+    assert recorded_deletes() == []
+    assert not engine.removing_deleted
+
+
+def test_a_removal_whose_event_was_dropped_is_taken_up_by_the_next_look(client, engine):
+    """A step that failed drops its REMOVED event: the next look takes the ended removal, so the simulation is not
+    left marked as being removed until the engine restarts
+    """
+    simulation_id = stored_simulation("deleted")
+    stored_simulation("newest")
+    db.session.delete(db.session.get(SimulationModel, simulation_id))
+    db.session.commit()
+    engine.cleaner = mock.Mock()
+    engine.cleaner.delete.remote.side_effect = lambda sim_id, pages: ray.put(None)
+
+    engine.handle("DELETED", simulation_id, "DIRECT")
+    engine.events.get(timeout=30)  # REMOVED, dropped
+    engine.remove_deleted()
+
+    assert recorded_deletes() == []
+    assert not engine.removing_deleted
+    assert engine.cleaner.delete.remote.call_count == 1
+
+
+def test_deletes_while_the_engine_was_away_are_removed_by_its_first_sweep(client, engine):
+    """Deleted while no engine ran (or its event was lost): the record stays, the sweep finds it"""
+    deleted = [stored_simulation(job_id) for job_id in ("first", "second")]
+    for simulation_id in deleted:
+        db.session.delete(db.session.get(SimulationModel, simulation_id))
+    db.session.commit()
+    engine.cleaner = mock.Mock()
+    engine.cleaner.delete.remote.side_effect = lambda sim_id, pages: ray.put(None)
+
+    engine.sweep()
+    engine.sweep()  # removals on their way are not requested again
+
+    assert engine.cleaner.delete.remote.call_args_list == [mock.call(deleted[0], True), mock.call(deleted[1], True)]
+
+
+def merging_simulation(platform: str) -> str:
+    """A simulation of the platform stuck merging; returns its job id"""
+    user = db.session.query(YaptideUserModel).first()
+    common = {
+        "user_id": user.id,
+        "input_type": InputType.FILES.value,
+        "sim_type": SimulationType.SHIELDHIT.value,
+        "title": platform,
+        "job_state": EntityState.MERGING_RUNNING.value,
+    }
+    if platform == "DIRECT":
+        simulation = CelerySimulationModel(job_id="mergingdirect", **common)
+    else:
+        cluster = ClusterModel(cluster_name="retired")
+        db.session.add(cluster)
+        db.session.commit()
+        simulation = BatchSimulationModel(job_id="mergingbatch", cluster_id=cluster.id, **common)
+    db.session.add(simulation)
+    db.session.commit()
+    return simulation.job_id
+
+
+def test_only_a_direct_simulation_cannot_be_deleted_while_merging(client):
+    """The engine's merge would store pages after the delete; an HPC one stuck merging, its cluster maybe out of
+    reach for a cancel, can still be deleted
+    """
+    direct, batch = merging_simulation("DIRECT"), merging_simulation("BATCH")
+    batch_id = db.session.query(SimulationModel.id).filter_by(job_id=batch).scalar()
+
+    assert client.delete("/user/simulations", query_string={"job_id": direct}).status_code == 403
+    assert client.delete("/user/simulations", query_string={"job_id": batch}).status_code == 200
+    assert recorded_deletes() == [batch_id]

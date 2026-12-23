@@ -237,8 +237,10 @@ def test_a_page_without_values_has_no_shard(client, sim_id):
     assert set(answer["estimators"][0]["pages"][0]["files"]) == set(result_format.FILES)
 
 
-def test_deleting_a_simulation_removes_its_objects_only(client, sim_id):
-    """The deleted simulation's pages go from the bucket, another simulation's stay"""
+def test_deleting_a_simulation_leaves_its_objects_to_the_engine(client, sim_id):
+    """The request only deletes the rows; the engine's removal (told by the database) takes the deleted simulation's
+    pages from the bucket, another simulation's stay
+    """
     other = new_simulation(client, "otherjob")
     upload_results(client, sim_id)
     upload_results(client, other)
@@ -248,6 +250,8 @@ def test_deleting_a_simulation_removes_its_objects_only(client, sim_id):
 
     assert db.session.get(SimulationModel, sim_id) is None
     assert db.session.query(PageObjectModel).count() == len(db.session.query(PageModel).all())
+    assert stored_keys(sim_id)
+    result_storage.delete_simulation(sim_id)
     assert stored_keys(sim_id) == set()
     assert stored_keys(other) == other_keys and other_keys
 
