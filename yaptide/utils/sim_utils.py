@@ -6,11 +6,17 @@ from typing import Callable, Optional
 
 import numpy as np
 from pymchelper.flair.Input import Card
-from converter.api import get_parser_from_str, run_parser
+from converter.api import REQUIRED_INPUT_FILES, get_parser_from_str, run_parser
 from yaptide.batch import result_format, results_merger
 from yaptide.utils.enums import InputType, SimulationType
 
 NSTAT_MATCH = r"NSTAT\s*\d*\s*\d*"
+
+PARTICLE_SOURCE_INPUT_FILES = {
+    SimulationType.SHIELDHIT: "beam.dat",
+    SimulationType.FLUKA: "fl_sim.inp",
+}
+FLUKA_INPUT_FILE = PARTICLE_SOURCE_INPUT_FILES[SimulationType.FLUKA]
 
 
 def json_pages(name: str, number: int, page: dict, values: np.ndarray) -> dict:  # skipcq: PYL-W0613
@@ -45,6 +51,14 @@ def get_json_type(payload_dict: dict) -> InputType:
     return InputType.EDITOR
 
 
+def get_simulation_type(payload_dict: dict) -> Optional[SimulationType]:
+    """Returns the simulator given by sim_type in the payload, or None if sim_type is unknown."""
+    try:
+        return SimulationType(payload_dict.get("sim_type"))
+    except ValueError:
+        return None
+
+
 def get_simulator_type_and_particle_source_input_file(
     payload_dict: dict,
 ) -> tuple[Optional[SimulationType], Optional[str]]:
@@ -65,17 +79,45 @@ def get_simulator_type_and_particle_source_input_file(
         logging.warning("Received payload doesn't have the input_files dictionary.")
         return None, None
 
-    # determining input file type - that information should most certainly be passed in the payload,
-    # but now it's not, so we have to do this ugly thing
-    if "beam.dat" in input_files:
-        return SimulationType.SHIELDHIT, "beam.dat"
-    inp_file = next((file for file in input_files if file.endswith(".inp")), None)
-    if inp_file:
-        return SimulationType.FLUKA, inp_file
+    simulation_type = get_simulation_type(payload_dict)
+    if simulation_type is None:
+        logging.warning("Unknown simulator type in the received payload: %s", payload_dict.get("sim_type"))
+        return None, None
 
-    # if we couldn't determine the file type, return a tuple of Nones
-    logging.warning("Couldn't determine the file type from the received payload.")
-    return None, None
+    file_name = PARTICLE_SOURCE_INPUT_FILES.get(simulation_type)
+    if file_name is None:
+        logging.warning("Primaries can't be read from input files of %s.", simulation_type.value)
+        return None, None
+    if file_name not in input_files:
+        logging.warning("Received payload for %s doesn't have the %s file.", simulation_type.value, file_name)
+        return None, None
+
+    return simulation_type, file_name
+
+
+def input_files_error(payload_dict: dict, input_type: str) -> Optional[str]:
+    """
+    Returns the reason why a run from input files can't start, or None if it can.
+    Runs from the editor are not checked.
+
+    Args:
+        payload_dict: A dictionary containing the payload received from a request.
+        input_type: The input type returned by `determine_input_type` for this payload.
+    """
+    if input_type != InputType.FILES.value:
+        return None
+
+    simulation_type = get_simulation_type(payload_dict)
+    # the backend runs from input files only the simulators whose primaries it can split between tasks
+    if simulation_type not in PARTICLE_SOURCE_INPUT_FILES:
+        return "SHIELD-HIT12A and FLUKA are the only simulators that can run from input files"
+
+    input_files = payload_dict.get("input_files") or {}
+    required_files = REQUIRED_INPUT_FILES[simulation_type.value]
+    missing_files = [file_name for file_name in required_files if file_name not in input_files]
+    if missing_files:
+        return f"Missing {', '.join(missing_files)} in input files"
+    return None
 
 
 def get_total_number_of_primaries(payload_dict: dict) -> Optional[int]:
@@ -247,16 +289,13 @@ def adjust_primaries_for_shieldhit_files(
 
 
 def adjust_primaries_for_fluka_files(
-    payload_files_dict: dict, ntasks: int = None, fluka_input_file: str = None
+    payload_files_dict: dict, ntasks: int = None, fluka_input_file: str = FLUKA_INPUT_FILE
 ) -> tuple[dict, int]:
-    """Adjusts number of primaries in *.inp file for FLUKA"""
+    """Adjusts number of primaries in fl_sim.inp file for FLUKA"""
     files_dict = copy.deepcopy(payload_files_dict["input_files"])
 
-    # if the primaries file name is not passed, get it from payload
-    if not fluka_input_file:
-        fluka_input_file = next((file for file in files_dict if file.endswith(".inp")), None)
-        if not fluka_input_file:
-            return {}, 0
+    if fluka_input_file not in files_dict:
+        return {}, 0
 
     # read number of primaries from fluka file
     all_input_lines: list[str] = files_dict[fluka_input_file].split("\n")
