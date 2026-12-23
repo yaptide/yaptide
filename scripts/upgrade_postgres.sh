@@ -19,7 +19,9 @@ OLD_CONTAINER=${CONTAINER}_old
 PROJECT=$(docker compose config | sed -n 's/^name: //p')
 OLD_VOLUME=${PROJECT}_data
 NEW_VOLUME=${PROJECT}_postgres
-DUMP=postgres-$(echo "$OLD_IMAGE" | sed 's/^[^:]*:\([0-9]*\).*/\1/')-$(date +%Y%m%d-%H%M%S).sql
+OLD_MAJOR=${OLD_IMAGE#*:}         # postgres:16-alpine -> 16-alpine
+OLD_MAJOR=${OLD_MAJOR%%[!0-9]*}   # 16-alpine -> 16
+DUMP=postgres-${OLD_MAJOR}-$(date +%Y%m%d-%H%M%S).sql
 
 fail() {
     echo "$*" >&2
