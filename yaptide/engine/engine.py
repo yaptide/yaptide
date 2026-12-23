@@ -307,6 +307,10 @@ class Engine:
         """Has the cleaner remove the objects, result pages included, of the deleted simulations the database
         recorded ("DeletedSimulation"), each once at a time; each removal ends with a REMOVED event
         """
+        # removals that ended without their REMOVED event being handled (a step that failed dropped it)
+        ended = [simulation_id for simulation_id, ref in self.removing_deleted.items() if ray.wait([ref], timeout=0)[0]]
+        for simulation_id in ended:
+            self.removed(simulation_id)
         deleted = db.session.query(DeletedSimulationModel.simulation_id).order_by(DeletedSimulationModel.simulation_id)
         for (simulation_id,) in deleted:
             if simulation_id not in self.removing_deleted:

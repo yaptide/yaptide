@@ -812,6 +812,26 @@ def test_a_deleted_simulation_is_forgotten_only_once_its_objects_are_removed(cli
     assert not engine.removing_deleted
 
 
+def test_a_removal_whose_event_was_dropped_is_taken_up_by_the_next_look(client, engine):
+    """A step that failed drops its REMOVED event: the next look takes the ended removal, so the simulation is not
+    left marked as being removed until the engine restarts
+    """
+    simulation_id = stored_simulation("deleted")
+    stored_simulation("newest")
+    db.session.delete(db.session.get(SimulationModel, simulation_id))
+    db.session.commit()
+    engine.cleaner = mock.Mock()
+    engine.cleaner.delete.remote.side_effect = lambda sim_id, pages: ray.put(None)
+
+    engine.handle("DELETED", simulation_id, "DIRECT")
+    engine.events.get(timeout=30)  # REMOVED, dropped
+    engine.remove_deleted()
+
+    assert recorded_deletes() == []
+    assert not engine.removing_deleted
+    assert engine.cleaner.delete.remote.call_count == 1
+
+
 def test_deletes_while_the_engine_was_away_are_removed_by_its_first_sweep(client, engine):
     """Deleted while no engine ran (or its event was lost): the record stays, the sweep finds it"""
     deleted = [stored_simulation(job_id) for job_id in ("first", "second")]
