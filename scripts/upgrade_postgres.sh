@@ -5,13 +5,14 @@
 #   docker compose down                     stop the whole stack first (volumes are kept)
 #   scripts/upgrade_postgres.sh             dump the old data, start the new postgresql service, restore, compare
 #   docker compose up -d                    start the rest of the stack again
-# The dump stays in the current directory (postgres-<old major>-<date>.sql). Reads POSTGRES_USER from .env.
+# The dump stays in the current directory (postgres-<old major>-<date>.sql). Takes POSTGRES_USER from the compose config.
 # Set OLD_POSTGRES_IMAGE for another old version (default postgres:16-alpine).
 set -euo pipefail
 cd "$(dirname "$0")/.."
-if [ -f .env ]; then set -a; . ./.env; set +a; fi
 
-DB_USER=${POSTGRES_USER:-yaptide_user}
+# the user as docker compose resolves it: .env is compose syntax, not always valid shell (e.g. "KEY = value")
+DB_USER=$(docker compose config | sed -n 's/^ *POSTGRES_USER: *//p' | head -n 1 | tr -d "\"'")
+DB_USER=${DB_USER:-yaptide_user}
 OLD_IMAGE=${OLD_POSTGRES_IMAGE:-postgres:16-alpine}
 CONTAINER=${POSTGRES_CONTAINER:-yaptide_postgresql}
 OLD_CONTAINER=${CONTAINER}_old
