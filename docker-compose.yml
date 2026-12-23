@@ -29,16 +29,18 @@ services:
       test: ["CMD", "redis-cli", "ping"]
 
   postgresql:
-    image: postgres:16-alpine
+    # a new major version cannot read the data of the previous one: scripts/upgrade_postgres.sh moves it over
+    image: postgres:19-alpine
     container_name: yaptide_postgresql
     restart: unless-stopped
     environment:
       POSTGRES_DB: ${POSTGRES_DB:-yaptide_db}
       POSTGRES_USER: ${POSTGRES_USER:-yaptide_user}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-yaptide_password}
-      PGDATA: /var/lib/postgresql/data/pgdata
+    # since Postgres 18 the image keeps its data under /var/lib/postgresql/<major>/docker; the volume "data" holds
+    # the data of Postgres 16 and is no longer used (kept for a rollback, remove it once the upgrade is done)
     volumes:
-      - data:/var/lib/postgresql/data
+      - postgres:/var/lib/postgresql
     ports:
       - 5432:5432
     healthcheck:
@@ -174,7 +176,7 @@ services:
 
 
 volumes:
-  data:
+  postgres:
   simulators:
   garage_meta:
   garage_data:
