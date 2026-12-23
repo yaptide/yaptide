@@ -5,7 +5,7 @@ import pytest
 from pytest import param
 
 from yaptide.batch.fluka_string_templates import ARRAY_FLUKA_BASH
-from yaptide.celery.utils.pymc import command_to_run_fluka
+from yaptide.engine.pymc import command_to_run_fluka
 from yaptide.utils.enums import SimulationType
 from yaptide.utils.sim_utils import (
     adjust_primaries_for_fluka_files,

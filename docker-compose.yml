@@ -90,8 +90,12 @@ services:
     image: yaptide_simulation_worker
     container_name: yaptide_simulation_worker
     restart: unless-stopped
+    # the engine runs as the main process, an init reaps the Ray processes it does not wait for
+    init: true
     volumes:
       - simulators:/simulators:rw
+    # Ray's object store lives in /dev/shm; it carries only the simulation input, the results go through storage
+    shm_size: 1gb
     deploy:
       resources:
         limits:
@@ -99,17 +103,30 @@ services:
           cpus: ${MAX_CORES-1.0}
     env_file: .env
     environment:
-      - CELERY_BROKER_URL=redis://yaptide_redis:6379/0
-      - CELERY_RESULT_BACKEND=redis://yaptide_redis:6379/0
-      - BACKEND_INTERNAL_URL=http://yaptide_flask:6000
-      - LOG_LEVEL_ROOT=${LOG_LEVEL_ROOT:-WARNING}
+      - LOG_LEVEL_ROOT=${LOG_LEVEL_ROOT:-INFO}
+      # the engine reads and writes simulations in the same database as Flask
+      - FLASK_SQLALCHEMY_DATABASE_URI=postgresql+psycopg://${POSTGRES_USER:-yaptide_user}:${POSTGRES_PASSWORD:-yaptide_password}@postgresql:5432/${POSTGRES_DB:-yaptide_db}
+      # simulation tasks run at once; empty means one per core the container may use (MAX_CORES)
+      - RAY_NUM_CPUS=${RAY_NUM_CPUS:-}
+      # a RAY_AUTH_TOKEN in .env (env_file) is used when set; an empty one here would hide the generated token
+      - RAY_AUTH_MODE=token
+      - PYTHONPATH=/usr/local/app
+      # the same storage as yaptide_flask: tasks pass their result files to the merge through it, the merge stores
+      # the pages
+      - RESULTS_S3_BUCKET=yaptide-results
+      - RESULTS_S3_ENDPOINT=http://garage:3900
+      - RESULTS_S3_ACCESS_KEY=${RESULTS_S3_ACCESS_KEY:?set RESULTS_S3_ACCESS_KEY in .env, see https://yaptide.github.io/for_developers/backend/docker-deployment/#result-storage}
+      - RESULTS_S3_SECRET_KEY=${RESULTS_S3_SECRET_KEY:?set RESULTS_S3_SECRET_KEY in .env, see https://yaptide.github.io/for_developers/backend/docker-deployment/#result-storage}
+    # no ports are published: nothing outside this container talks to Ray
     healthcheck:
-      test: ["CMD-SHELL", "celery --app yaptide.celery.simulation_worker inspect ping"]
+      # GCS answering is not enough: without the raylet no task can run, while the container keeps running
+      test: ["CMD-SHELL", "ray health-check --address localhost:6379 && grep -qx raylet /proc/[0-9]*/comm"]
     depends_on:
-      redis:
-        condition: service_healthy
+      # Flask prepares the database schema before it reports healthy
       yaptide_flask:
         condition: service_healthy
+      garage:
+        condition: service_started
 
   yaptide_helper_worker:
     build:

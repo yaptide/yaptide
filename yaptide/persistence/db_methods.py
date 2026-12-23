@@ -1,7 +1,8 @@
 import logging
 from typing import Optional, Union
 
-from sqlalchemy import and_
+from sqlalchemy import and_, func
+from sqlalchemy.exc import InterfaceError, InternalError, OperationalError
 from sqlalchemy.orm import with_polymorphic
 
 from yaptide.persistence.database import db
@@ -108,6 +109,103 @@ def fetch_task_by_sim_id_and_task_id(sim_id: int, task_id: int) -> Union[BatchTa
     TaskPoly = with_polymorphic(TaskModel, [BatchTaskModel, CeleryTaskModel])
     task = db.session.query(TaskPoly).filter_by(simulation_id=sim_id, task_id=task_id).first()
     return task
+
+
+# errors of the database or the connection, not of the data - retrying later can succeed
+DATABASE_FAILURES = (OperationalError, InterfaceError, InternalError)
+
+
+def fetch_task_summary(sim_id: int) -> dict:
+    """Number of tasks in each state and the primaries of all tasks of a simulation, counted by the database"""
+    return fetch_task_summaries([sim_id])[sim_id]
+
+
+def fetch_task_summaries(sim_ids: list[int]) -> dict[int, dict]:
+    """fetch_task_summary of many simulations in one query"""
+    rows = (
+        db.session.query(
+            TaskModel.simulation_id,
+            TaskModel.task_state,
+            func.count(TaskModel.id),
+            func.sum(TaskModel.requested_primaries),
+            func.sum(TaskModel.simulated_primaries),
+        )
+        .filter(TaskModel.simulation_id.in_(sim_ids))
+        .group_by(TaskModel.simulation_id, TaskModel.task_state)
+        .all()
+    )
+    summaries = {
+        sim_id: {"ntasks": 0, "task_states": {}, "requested_primaries": 0, "simulated_primaries": 0}
+        for sim_id in sim_ids
+    }
+    for sim_id, state, count, requested, simulated in rows:
+        summary = summaries[sim_id]
+        summary["ntasks"] += count
+        summary["task_states"][state] = count
+        summary["requested_primaries"] += int(requested or 0)
+        summary["simulated_primaries"] += int(simulated or 0)
+    return summaries
+
+
+def bulk_update_task_states(sim_id: int, task_updates: list[dict]) -> int:
+    """Updates many tasks of one simulation in a single query and a single commit.
+
+    `task_updates` is a list of `{"task_id": int, "update_dict": dict}` entries.
+    Returns the number of tasks that were found and updated.
+    """
+    updates_by_task_id = {update["task_id"]: update["update_dict"] for update in task_updates}
+    TaskPoly = with_polymorphic(TaskModel, [BatchTaskModel, CeleryTaskModel])
+    tasks = (
+        db.session.query(TaskPoly)
+        .filter(TaskModel.simulation_id == sim_id, TaskModel.task_id.in_(updates_by_task_id.keys()))
+        # locked and read again, in one order so two reports do not deadlock: a cancel committed meanwhile is kept
+        .order_by(TaskModel.task_id)
+        .with_for_update(of=TaskModel.__table__, key_share=True)
+        .populate_existing()
+        .all()
+    )
+    found_task_ids = [task.task_id for task in tasks]
+    # one malformed update must not fail the whole batch - its sender would send the whole batch again
+    for task in tasks:
+        _apply_task_update(task, updates_by_task_id[task.task_id], sim_id)
+    try:
+        db.session.commit()
+    except DATABASE_FAILURES:
+        # the database itself is failing, not the data - an error makes the sender (the engine) try the batch again
+        db.session.rollback()
+        raise
+    except Exception as e:  # skipcq: PYL-W0703
+        # a value the database rejects only shows up here - retry the tasks one by one, so the others still land
+        logging.error("Bulk update of simulation %d rejected by the database, retrying task by task: %s", sim_id, e)
+        db.session.rollback()
+        for task, task_id in zip(tasks, found_task_ids):
+            # the rollback released the locks
+            db.session.refresh(task, with_for_update={"key_share": True})
+            _apply_task_update(task, updates_by_task_id[task_id], sim_id)
+            try:
+                db.session.commit()
+            except DATABASE_FAILURES:
+                db.session.rollback()
+                raise
+            except Exception as task_error:  # skipcq: PYL-W0703
+                # rollback first - the failed commit leaves the session unusable, even for reading task attributes
+                db.session.rollback()
+                logging.error("Skipping invalid update for task %d of simulation %d: %s", task_id, sim_id, task_error)
+    if len(tasks) != len(updates_by_task_id):
+        missing = set(updates_by_task_id.keys()) - set(found_task_ids)
+        logging.warning("Simulation %d has no tasks with ids %s, skipping their updates", sim_id, sorted(missing))
+    return len(tasks)
+
+
+def _apply_task_update(task: Union[BatchTaskModel, CeleryTaskModel], update_dict: dict, sim_id: int) -> None:
+    """Applies a single task update, a malformed one leaves the task untouched"""
+    task_id = task.task_id
+    try:
+        task.update_state(update_dict)
+    except Exception as e:  # skipcq: PYL-W0703
+        # update_state may have set some fields before it failed - expiring drops them, the update is skipped whole
+        db.session.expire(task)
+        logging.error("Skipping invalid update for task %d of simulation %d: %s", task_id, sim_id, e)
 
 
 def fetch_tasks_by_sim_id(sim_id: int) -> Union[list[BatchTaskModel], list[CeleryTaskModel]]:
@@ -221,13 +319,18 @@ def fetch_logfiles_by_sim_id(sim_id: int) -> LogfilesModel:
 
 def update_task_state(task: Union[BatchTaskModel, CeleryTaskModel], update_dict: dict) -> None:
     """Updates task state and makes commit"""
+    # locked and read again: a cancel committed by another request after this one read the task is kept;
+    # key_share (FOR NO KEY UPDATE) does not wait for requests only adding rows that point to this one
+    db.session.refresh(task, with_for_update={"key_share": True})
     task.update_state(update_dict)
     db.session.commit()
 
 
 def update_simulation_state(simulation: Union[BatchSimulationModel, CelerySimulationModel], update_dict: dict) -> None:
     """Updates simulation state and makes commit"""
-    if simulation.update_state(update_dict):
-        db.session.commit()
-    else:
-        logging.warning("Simulation state not updated, skipping commit")
+    # locked and read again: a final state committed by another request after this one read the row is kept;
+    # key_share (FOR NO KEY UPDATE) does not wait for a results upload adding estimators of this simulation
+    db.session.refresh(simulation, with_for_update={"key_share": True})
+    if not simulation.update_state(update_dict):
+        logging.warning("Simulation state not updated")
+    db.session.commit()

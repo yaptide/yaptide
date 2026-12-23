@@ -1,5 +1,4 @@
 import logging
-from collections import Counter
 from datetime import datetime
 
 from flask import request
@@ -7,22 +6,14 @@ from flask_restful import Resource
 from marshmallow import Schema, fields
 from uuid import uuid4
 
-from yaptide.celery.simulation_worker import celery_app
-from yaptide.celery.utils.manage_tasks import run_job
+from yaptide.persistence.database import db
 from yaptide.persistence.db_methods import (
-    add_object_to_db,
     fetch_celery_simulation_by_job_id,
     fetch_celery_tasks_by_sim_id,
-    make_commit_to_db,
     update_simulation_state,
     update_task_state,
 )
-from yaptide.persistence.models import (
-    CelerySimulationModel,
-    CeleryTaskModel,
-    InputModel,
-    UserModel,
-)
+from yaptide.persistence.models import CelerySimulationModel, CeleryTaskModel, InputModel, UserModel
 from yaptide.routes.utils.decorators import requires_auth
 from yaptide.routes.utils.response_templates import error_validation_response, yaptide_response
 from yaptide.routes.utils.utils import (
@@ -30,20 +21,19 @@ from yaptide.routes.utils.utils import (
     determine_input_type,
     make_input_dict,
     get_clamped_ntasks_value,
+    job_status_content,
 )
-from yaptide.routes.utils.tokens import encode_simulation_auth_token
 from yaptide.utils.enums import EntityState, PlatformType
 from yaptide.utils.sim_utils import input_files_error
-from yaptide.utils.helper_tasks import terminate_unfinished_tasks
 
 
 class JobsDirect(Resource):
-    """Class responsible for simulations run directly with celery"""
+    """Simulations run directly on the server: stored here, run by the engine (yaptide/engine)"""
 
     @staticmethod
     @requires_auth()
     def post(user: UserModel):
-        """Submit simulation job to celery"""
+        """Stores a simulation for the engine to run"""
         payload_dict: dict = request.get_json(force=True)
         if not payload_dict:
             return yaptide_response(message="No JSON in body", code=400)
@@ -66,46 +56,29 @@ class JobsDirect(Resource):
         # ensure the ntasks value is in allowed range
         payload_dict["ntasks"] = get_clamped_ntasks_value(payload_dict=payload_dict, ntasks=payload_dict["ntasks"])
 
-        # create a new simulation in the database, not waiting for the job to finish
+        # the simulation, its tasks and input in one commit: the engine starts what it finds PENDING
         job_id = datetime.now().strftime("%Y%m%d-%H%M%S-") + str(uuid4()) + PlatformType.DIRECT.value
+        input_dict = make_input_dict(payload_dict=payload_dict, input_type=input_type)
+        requested_primaries = input_dict["number_of_all_primaries"] // payload_dict["ntasks"]
         simulation = CelerySimulationModel(
             user_id=user.id,
             job_id=job_id,
             sim_type=payload_dict["sim_type"],
             input_type=input_type,
             title=payload_dict.get("title", ""),
+            job_state=EntityState.PENDING.value,
         )
-        add_object_to_db(simulation)
-        update_key = encode_simulation_auth_token(simulation.id)
-        logging.info("Simulation %d created and inserted into DB", simulation.id)
-        logging.debug("Update key set to %s", update_key)
-
-        input_dict = make_input_dict(payload_dict=payload_dict, input_type=input_type)
-        # create tasks in the database in the default PENDING state
-        celery_ids = [str(uuid4()) for _ in range(payload_dict["ntasks"])]
-        requested_primaries = input_dict["number_of_all_primaries"] // payload_dict["ntasks"]
-        for i in range(payload_dict["ntasks"]):
-            task = CeleryTaskModel(
-                simulation_id=simulation.id, task_id=i, celery_id=celery_ids[i], requested_primaries=requested_primaries
-            )
-            add_object_to_db(task, make_commit=False)
-        make_commit_to_db()
-
-        # submit the asynchronous job to celery
-        simulation.merge_id = run_job(
-            input_dict["input_files"],
-            update_key,
-            simulation.id,
-            payload_dict["ntasks"],
-            celery_ids,
-            payload_dict["sim_type"],
-        )
-
-        input_model = InputModel(simulation_id=simulation.id)
+        # the relationships do not cascade saving, so the children are added themselves
+        simulation.tasks = [
+            CeleryTaskModel(task_id=task_id, requested_primaries=requested_primaries)
+            for task_id in range(payload_dict["ntasks"])
+        ]
+        input_model = InputModel()
         input_model.data = input_dict
-        add_object_to_db(input_model)
-        if simulation.update_state({"job_state": EntityState.PENDING.value}):
-            make_commit_to_db()
+        simulation.inputs = [input_model]
+        db.session.add_all([simulation, input_model, *simulation.tasks])
+        db.session.commit()
+        logging.info("Simulation %d stored for the engine", simulation.id)
 
         return yaptide_response(message="Task started", code=202, content={"job_id": simulation.job_id})
 
@@ -113,6 +86,8 @@ class JobsDirect(Resource):
         """Class specifies API parameters for GET and DELETE request"""
 
         job_id = fields.String()
+        # the UI needs only the totals; the list of tasks stays the default for older clients
+        tasks = fields.Boolean(load_default=True)
 
     @staticmethod
     @requires_auth()
@@ -131,38 +106,10 @@ class JobsDirect(Resource):
         if not is_owned:
             return yaptide_response(message=error_message, code=res_code)
 
-        # find appropriate simulation in the database
         simulation = fetch_celery_simulation_by_job_id(job_id=job_id)
-
-        tasks = fetch_celery_tasks_by_sim_id(sim_id=simulation.id)
-
-        job_tasks_status = [task.get_status_dict() for task in tasks]
-
-        if simulation.job_state in (EntityState.COMPLETED.value, EntityState.FAILED.value):
-            return yaptide_response(
-                message=f"Job state: {simulation.job_state}",
-                code=200,
-                content={
-                    "job_state": simulation.job_state,
-                    "job_tasks_status": job_tasks_status,
-                },
-            )
-
-        job_info = {"job_state": simulation.job_state}
-        status_counter = Counter([task["task_state"] for task in job_tasks_status])
-        if status_counter[EntityState.PENDING.value] == len(job_tasks_status):
-            job_info["job_state"] = EntityState.PENDING.value
-        elif status_counter[EntityState.FAILED.value] == len(job_tasks_status):
-            job_info["job_state"] = EntityState.FAILED.value
-        elif status_counter[EntityState.RUNNING.value] > 0:
-            job_info["job_state"] = EntityState.RUNNING.value
-
-        # if simulation is not found, return error
-        update_simulation_state(simulation=simulation, update_dict=job_info)
-
-        job_info["job_tasks_status"] = job_tasks_status
-
-        return yaptide_response(message=f"Job state: {job_info['job_state']}", code=200, content=job_info)
+        # a read only: the state follows the tasks when they report, not when someone looks
+        content = job_status_content(simulation, with_tasks=param_dict["tasks"])
+        return yaptide_response(message=f"Job state: {simulation.job_state}", code=200, content=content)
 
     @staticmethod
     @requires_auth()
@@ -196,21 +143,16 @@ class JobsDirect(Resource):
                 },
             )
 
-        tasks = fetch_celery_tasks_by_sim_id(sim_id=simulation.id)
-        celery_ids = [
-            task.celery_id
-            for task in tasks
-            if task.task_state in [EntityState.PENDING.value, EntityState.RUNNING.value, EntityState.UNKNOWN.value]
-        ]
-
-        # The merge_id is canceled first because merge task starts after run simulation tasks are finished/canceled.
-        # We don't want it to run accidentally.
-        celery_app.control.revoke(simulation.merge_id, terminate=True, signal="SIGINT")
-        celery_app.control.revoke(celery_ids, terminate=True, signal="SIGINT")
+        # the engine sees the state and stops the tasks
         update_simulation_state(simulation=simulation, update_dict={"job_state": EntityState.CANCELED.value})
-        for task in tasks:
+        if simulation.job_state != EntityState.CANCELED.value:
+            # finished meanwhile
+            return yaptide_response(
+                message=f"Cannot cancel job which is in {simulation.job_state} state",
+                code=200,
+                content={"job_state": simulation.job_state},
+            )
+        for task in fetch_celery_tasks_by_sim_id(sim_id=simulation.id):
             if task.task_state in [EntityState.PENDING.value, EntityState.RUNNING.value]:
                 update_task_state(task=task, update_dict={"task_state": EntityState.CANCELED.value})
-
-        terminate_unfinished_tasks.delay(simulation_id=simulation.id)
         return yaptide_response(message="Cancelled sucessfully", code=200)
