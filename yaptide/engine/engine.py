@@ -44,6 +44,7 @@ from yaptide.persistence.db_methods import (
 from yaptide.persistence.models import (
     ENGINE_CHANNEL,
     CelerySimulationModel,
+    DeletedSimulationModel,
     LogfilesModel,
     SimulationModel,
     TaskModel,
@@ -154,7 +155,8 @@ def deleted_for_good(simulation_id: int) -> bool:
 
 
 # one removal at a time: removing many at once would swamp the storage. A call lost with the actor (a restart, the
-# engine's) loses nothing: the engine's next look for orphans finds the objects again
+# engine's) or failing loses nothing: a deleted simulation stays in "DeletedSimulation" until its removal ended, and
+# what tasks left under work/ the engine's next look for orphans finds again
 @ray.remote(num_cpus=0, max_restarts=-1)
 class StorageCleaner:
     """Removes the objects of deleted simulations in storage, so the engine does not wait for it"""
@@ -202,14 +204,16 @@ class Engine:
         """Engine with nothing running yet"""
         self.inbox = ProgressInbox.remote()
         self.cleaner = StorageCleaner.remote()
-        # deleted simulations whose objects the cleaner removes: (simulation id, with pages) -> the removal's ref
-        self.removing: dict[tuple[int, bool], ray.ObjectRef] = {}
+        # simulations whose objects the cleaner removes: simulation id -> the removal's ref; deleted ones (from
+        # "DeletedSimulation", result pages too) and orphans (what tasks left under work/) apart
+        self.removing_deleted: dict[int, ray.ObjectRef] = {}
+        self.removing: dict[int, ray.ObjectRef] = {}
         self.running: dict[int, Running] = {}
         self.progress_saved = 0.0
         # whether a NEW_STATE event will come; not while saves are throttled (the next round of progress re-arms it)
         self.inbox_watched = False
-        # (event, simulation id, platform): PENDING, CANCELED and DELETED from Postgres, FINISHED and NEW_STATE
-        # from Ray, SWEEP from the listener when it (re)connects
+        # (event, simulation id, platform): PENDING, CANCELED and DELETED from Postgres, FINISHED, NEW_STATE and
+        # REMOVED from Ray, SWEEP from the listener when it (re)connects
         self.events: queue.Queue = queue.Queue()
         # a step failed: what it missed is caught by a sweep, once (many failed events need one sweep)
         self.sweep_due = True
@@ -247,6 +251,8 @@ class Engine:
                 if time.monotonic() - last_orphan_sweep >= ORPHAN_SWEEP_SECONDS:
                     last_orphan_sweep = time.monotonic()
                     self.delete_orphans()
+                    # removals that failed are tried again
+                    self.remove_deleted()
                 failing_since = None
                 database_retry = 0.0
             except DATABASE_FAILURES as error:
@@ -272,6 +278,8 @@ class Engine:
         """Acts on one event; the platform comes with the database's events"""
         if event == "SWEEP":
             self.sweep()
+        elif event == "REMOVED":
+            self.removed(simulation_id)
         elif platform not in (None, PlatformType.DIRECT.value):
             # HPC simulations are not the engine's yet, only the objects of deleted ones (below)
             pass
@@ -293,28 +301,53 @@ class Engine:
             self.collect_guarded(simulation_id, running, set(ready))
         # after its tasks were stopped above
         if event == "DELETED":
-            self.delete_stored({simulation_id}, pages=True)
+            self.remove_deleted()
 
-    def delete_stored(self, simulation_ids: set[int], pages: bool) -> None:
-        """Has the cleaner remove the objects of the simulations not in the database, their result pages too when
-        pages is set (a delete event, never a guess), each simulation once at a time; reports the removals that ended
-        with an error
+    def remove_deleted(self) -> None:
+        """Has the cleaner remove the objects, result pages included, of the deleted simulations the database
+        recorded ("DeletedSimulation"), each once at a time; each removal ends with a REMOVED event
         """
-        for removal, ref in list(self.removing.items()):
+        deleted = db.session.query(DeletedSimulationModel.simulation_id).order_by(DeletedSimulationModel.simulation_id)
+        for (simulation_id,) in deleted:
+            if simulation_id not in self.removing_deleted:
+                ref = self.cleaner.delete.remote(simulation_id, True)
+                self.removing_deleted[simulation_id] = ref
+                self.watch(ref, simulation_id, "REMOVED")
+
+    def removed(self, simulation_id: int) -> None:
+        """A removal ended: the deleted simulation is forgotten, unless the removal failed, then the next look tries
+        again (within the hour, or at the next sweep)
+        """
+        ref = self.removing_deleted.pop(simulation_id, None)
+        if ref is None:
+            return
+        try:
+            ray.get(ref)
+        except Exception:  # skipcq: PYL-W0703
+            logging.exception("Removing the objects of deleted simulation %d failed, trying again later", simulation_id)
+            return
+        db.session.query(DeletedSimulationModel).filter_by(simulation_id=simulation_id).delete()
+        db.session.commit()
+
+    def delete_stored(self, simulation_ids: set[int]) -> None:
+        """Has the cleaner remove what the tasks of the simulations not in the database stored (never result pages),
+        each simulation once at a time; reports the removals that ended with an error
+        """
+        for simulation_id, ref in list(self.removing.items()):
             if ray.wait([ref], timeout=0)[0]:
-                del self.removing[removal]
+                del self.removing[simulation_id]
                 try:
                     ray.get(ref)
                 except Exception:  # skipcq: PYL-W0703
-                    logging.exception("Removing the objects of deleted simulation %d failed", removal[0])
-        wanted = {simulation_id for simulation_id in simulation_ids if (simulation_id, pages) not in self.removing}
+                    logging.exception("Removing the objects of deleted simulation %d failed", simulation_id)
+        wanted = simulation_ids - set(self.removing)
         existing = db.session.query(SimulationModel.id).filter(SimulationModel.id.in_(wanted))
         for simulation_id in sorted(wanted - {simulation_id for (simulation_id,) in existing}):
-            self.removing[(simulation_id, pages)] = self.cleaner.delete.remote(simulation_id, pages)
+            self.removing[simulation_id] = self.cleaner.delete.remote(simulation_id, False)
 
     def delete_orphans(self) -> None:
         """Removes what tasks left in storage (never result pages) of simulations no longer in the database, e.g. ones
-        whose delete event came while nobody listened
+        deleted while their tasks stored results, or removals that failed
 
         Only of ids below the newest simulation's: an engine given an empty database, or one restored from an older
         backup, must not empty the storage (the cleaner checks again).
@@ -325,7 +358,7 @@ class Engine:
             logging.exception("Looking for objects of deleted simulations failed, trying again later")
             return
         newest = db.session.query(func.max(SimulationModel.id)).scalar() or 0
-        self.delete_stored({simulation_id for simulation_id in stored if simulation_id < newest}, pages=False)
+        self.delete_stored({simulation_id for simulation_id in stored if simulation_id < newest})
 
     def watch(self, ref, simulation_id: Optional[int], event: str = "FINISHED") -> None:
         """Ray puts an event into the queue when the task or merge finishes (from a thread of its own)"""
@@ -358,10 +391,13 @@ class Engine:
                 logging.exception("Removing the results stored by the lost tasks of %d failed", simulation.id)
 
     def sweep(self) -> None:
-        """Brings the engine in line with the database: stops what was cancelled, starts what waits, takes results"""
+        """Brings the engine in line with the database: stops what was cancelled, starts what waits, takes results,
+        removes the objects of what was deleted
+        """
         self.stop_cancelled()
         self.start_pending()
         self.collect_finished()
+        self.remove_deleted()
 
     def start_pending(self) -> None:
         """Submits the tasks of every simulation waiting to start"""

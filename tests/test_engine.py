@@ -19,8 +19,11 @@ from yaptide.engine.simulation import WORK_DIR_PREFIX, backend_app
 from yaptide.persistence import result_storage
 from yaptide.persistence.database import db
 from yaptide.persistence.models import (
+    BatchSimulationModel,
     CelerySimulationModel,
     CeleryTaskModel,
+    ClusterModel,
+    DeletedSimulationModel,
     EstimatorModel,
     LogfilesModel,
     PageModel,
@@ -771,3 +774,88 @@ def test_engine_stops_when_its_listener_died(client, monkeypatch):
 
     with pytest.raises(SystemExit, match="listening"):
         engine.run(listener)
+
+
+def recorded_deletes() -> list[int]:
+    """Deleted simulations whose objects are not removed yet, as the database recorded them"""
+    db.session.expire_all()
+    return [row.simulation_id for row in db.session.query(DeletedSimulationModel).order_by("simulation_id")]
+
+
+@ray.remote(num_cpus=0)
+def failing_removal() -> None:
+    """A removal the storage refused"""
+    raise RuntimeError("storage refused the delete")
+
+
+def test_a_deleted_simulation_is_forgotten_only_once_its_objects_are_removed(client, engine, monkeypatch):
+    """The database records every delete; the engine clears the record after the removal, a failed removal is
+    requested again by the next look
+    """
+    simulation_id = stored_simulation("deleted")
+    stored_simulation("newest")
+    db.session.delete(db.session.get(SimulationModel, simulation_id))
+    db.session.commit()
+    assert recorded_deletes() == [simulation_id]
+    removals = [failing_removal.remote(), ray.put(None)]
+    engine.cleaner = mock.Mock()
+    engine.cleaner.delete.remote.side_effect = lambda sim_id, pages: removals.pop(0)
+
+    engine.handle("DELETED", simulation_id, "DIRECT")
+    engine.handle(*engine.events.get(timeout=30))  # REMOVED, failed
+    assert recorded_deletes() == [simulation_id]
+    engine.remove_deleted()
+    engine.handle(*engine.events.get(timeout=30))  # REMOVED
+
+    assert engine.cleaner.delete.remote.call_args_list == [mock.call(simulation_id, True)] * 2
+    assert recorded_deletes() == []
+    assert not engine.removing_deleted
+
+
+def test_deletes_while_the_engine_was_away_are_removed_by_its_first_sweep(client, engine):
+    """Deleted while no engine ran (or its event was lost): the record stays, the sweep finds it"""
+    deleted = [stored_simulation(job_id) for job_id in ("first", "second")]
+    for simulation_id in deleted:
+        db.session.delete(db.session.get(SimulationModel, simulation_id))
+    db.session.commit()
+    engine.cleaner = mock.Mock()
+    engine.cleaner.delete.remote.side_effect = lambda sim_id, pages: ray.put(None)
+
+    engine.sweep()
+    engine.sweep()  # removals on their way are not requested again
+
+    assert engine.cleaner.delete.remote.call_args_list == [mock.call(deleted[0], True), mock.call(deleted[1], True)]
+
+
+def merging_simulation(platform: str) -> str:
+    """A simulation of the platform stuck merging; returns its job id"""
+    user = db.session.query(YaptideUserModel).first()
+    common = {
+        "user_id": user.id,
+        "input_type": InputType.FILES.value,
+        "sim_type": SimulationType.SHIELDHIT.value,
+        "title": platform,
+        "job_state": EntityState.MERGING_RUNNING.value,
+    }
+    if platform == "DIRECT":
+        simulation = CelerySimulationModel(job_id="mergingdirect", **common)
+    else:
+        cluster = ClusterModel(cluster_name="retired")
+        db.session.add(cluster)
+        db.session.commit()
+        simulation = BatchSimulationModel(job_id="mergingbatch", cluster_id=cluster.id, **common)
+    db.session.add(simulation)
+    db.session.commit()
+    return simulation.job_id
+
+
+def test_only_a_direct_simulation_cannot_be_deleted_while_merging(client):
+    """The engine's merge would store pages after the delete; an HPC one stuck merging, its cluster maybe out of
+    reach for a cancel, can still be deleted
+    """
+    direct, batch = merging_simulation("DIRECT"), merging_simulation("BATCH")
+    batch_id = db.session.query(SimulationModel.id).filter_by(job_id=batch).scalar()
+
+    assert client.delete("/user/simulations", query_string={"job_id": direct}).status_code == 403
+    assert client.delete("/user/simulations", query_string={"job_id": batch}).status_code == 200
+    assert recorded_deletes() == [batch_id]

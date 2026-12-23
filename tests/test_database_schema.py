@@ -41,13 +41,17 @@ def test_new_database_gets_tables_and_is_marked_current(app):
     prepare_database()
 
     assert inspect(db.engine).has_table("PageObject")
+    assert inspect(db.engine).has_table("DeletedSimulation")
     assert version() == head()
 
 
 def test_database_under_migrations_is_migrated(app):
     """A table added by a migration is created by that migration, without clashing with the models"""
     db.create_all()
+    # the tables of the later migrations
     db.session.execute(text('DROP TABLE "PageObject"'))
+    db.session.execute(text('DROP TABLE "DeletedSimulation"'))
+    db.session.execute(text("DROP TRIGGER simulation_deleted"))
     db.session.commit()
     flask_migrate.stamp(revision=PREVIOUS)
 

@@ -130,15 +130,27 @@ class SimulationModel(db.Model):
         return db_commit_required
 
 
+class DeletedSimulationModel(db.Model):
+    """A deleted simulation whose objects in storage the engine has not removed yet. The database writes it itself,
+    in the transaction of the delete (the trigger below), so no delete is missed, whoever deletes and whether the
+    engine runs or not; the engine removes the row once the objects are gone
+    """
+
+    __tablename__ = "DeletedSimulation"
+    simulation_id: Column[int] = db.Column(db.Integer, primary_key=True, autoincrement=False)
+    deleted_at: Column[datetime] = db.Column(db.DateTime(timezone=True), server_default=now(), nullable=False)
+
+
 # Postgres tells the engine (yaptide/engine/engine.py) about the direct simulations it has to start or stop: every
 # change, from any route, script or psql, sends the event when its transaction commits. A deleted simulation of any
-# platform sends one too, the engine removes its objects in storage. The migration 7c4e1a9d2b6f creates the same for
-# databases created before.
+# platform is recorded in "DeletedSimulation" and sends an event too, the engine removes its objects in storage.
+# The migration 7c4e1a9d2b6f creates the same for databases created before.
 ENGINE_CHANNEL = "yaptide_engine"
 NOTIFY_ENGINE_FUNCTION = DDL("""
 CREATE OR REPLACE FUNCTION notify_engine() RETURNS trigger AS $$
 BEGIN
     IF TG_OP = 'DELETE' THEN
+        INSERT INTO "DeletedSimulation" (simulation_id) VALUES (OLD.id) ON CONFLICT DO NOTHING;
         PERFORM pg_notify(
             'yaptide_engine',
             json_build_object('simulation', OLD.id, 'platform', OLD.platform, 'event', 'DELETED')::text
@@ -160,8 +172,16 @@ CREATE OR REPLACE TRIGGER simulation_engine_events AFTER INSERT OR UPDATE OF job
 FOR EACH ROW EXECUTE FUNCTION notify_engine()
 """)
 NOTIFY_STATEMENTS = (NOTIFY_ENGINE_FUNCTION, NOTIFY_ENGINE_TRIGGER)
+# SQLite (local development) sends no events, but records the deletes the same way, for the engine's sweeps
+RECORD_DELETES_SQLITE = DDL("""
+CREATE TRIGGER IF NOT EXISTS simulation_deleted AFTER DELETE ON "Simulation"
+BEGIN INSERT OR IGNORE INTO "DeletedSimulation" (simulation_id) VALUES (OLD.id); END
+""")
+# after all tables, also those that existed already (create_all skips them, and with them their own after_create):
+# so a database whose tables were only ever created from the models gets the triggers too
 for statement in NOTIFY_STATEMENTS:
-    event.listen(SimulationModel.__table__, "after_create", statement.execute_if(dialect="postgresql"))
+    event.listen(db.metadata, "after_create", statement.execute_if(dialect="postgresql"))
+event.listen(db.metadata, "after_create", RECORD_DELETES_SQLITE.execute_if(dialect="sqlite"))
 
 
 class CelerySimulationModel(SimulationModel):
@@ -460,11 +480,6 @@ def prepare_database():
     if inspect(db.engine).has_table("alembic_version"):
         flask_migrate.upgrade()
     else:
+        # the triggers come with it, also on tables that existed already (after_create of the metadata above)
         db.create_all()
-        if db.engine.dialect.name == "postgresql":
-            # create_all skips existing tables, and with them their after_create triggers; the stamp below skips
-            # their migrations, so a database whose tables were only ever created from the models gets them here
-            with db.engine.begin() as connection:
-                for notify_statement in NOTIFY_STATEMENTS:
-                    connection.execute(notify_statement)
         flask_migrate.stamp()

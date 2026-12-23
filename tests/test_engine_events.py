@@ -77,6 +77,23 @@ def direct_simulation(job_state: str = EntityState.PENDING.value) -> CelerySimul
     return simulation
 
 
+def recorded_deletes() -> list[int]:
+    """Deleted simulations the database recorded for the engine"""
+    return db.session.execute(text('SELECT simulation_id FROM "DeletedSimulation" ORDER BY 1')).scalars().all()
+
+
+def test_a_delete_rolled_back_records_nothing(listener):
+    """The record and the event belong to the delete's transaction"""
+    simulation_id = direct_simulation().id
+    events(listener)
+
+    db.session.delete(db.session.get(SimulationModel, simulation_id))
+    db.session.flush()
+    db.session.rollback()
+
+    assert events(listener) == [] and recorded_deletes() == []
+
+
 def test_stored_cancelled_and_deleted_simulations_send_events(listener):
     """The engine hears what it has to start or stop, after the transaction commits"""
     simulation_id = direct_simulation().id
@@ -90,6 +107,7 @@ def test_stored_cancelled_and_deleted_simulations_send_events(listener):
     db.session.delete(db.session.get(SimulationModel, simulation_id))
     db.session.commit()
     assert events(listener) == [("DELETED", simulation_id, "DIRECT")]
+    assert recorded_deletes() == [simulation_id]
 
 
 def test_states_the_engine_writes_itself_send_nothing(listener):
@@ -130,6 +148,7 @@ def test_batch_simulations_send_only_their_delete(listener):
     db.session.delete(simulation)
     db.session.commit()
     assert events(listener) == [("DELETED", simulation_id, "BATCH")]
+    assert recorded_deletes() == [simulation_id]
 
 
 def test_database_with_tables_from_the_models_only_gets_the_trigger(listener):
