@@ -607,9 +607,9 @@ def test_objects_are_removed_only_of_ids_no_new_simulation_can_get(client, monke
         db.session.delete(db.session.get(SimulationModel, simulation_id))
     db.session.commit()
 
-    cleaner.delete(second, True)  # still in the database
-    cleaner.delete(newest, True)  # SQLite gives the highest id again
-    cleaner.delete(first, False)
+    assert cleaner.delete(second, True)  # still in the database: its objects are its own, nothing to come back to
+    assert not cleaner.delete(newest, True)  # SQLite gives the highest id again: to be looked at again
+    assert cleaner.delete(first, False)
     assert removed == [((first,), {"pages": False})]
 
 
@@ -702,7 +702,7 @@ def test_delete_event_removes_the_objects_with_the_pages(client, engine, cluster
     engine.handle(EntityState.PENDING.value, running, "DIRECT")
     finished = stored_simulation("hpc")
     engine.cleaner = mock.Mock()
-    engine.cleaner.delete.remote.side_effect = lambda sim_id, pages: ray.put(None)
+    engine.cleaner.delete.remote.side_effect = lambda sim_id, pages: ray.put(True)
     for simulation_id in (running, finished):
         db.session.delete(db.session.get(SimulationModel, simulation_id))
     db.session.commit()
@@ -797,7 +797,7 @@ def test_a_deleted_simulation_is_forgotten_only_once_its_objects_are_removed(cli
     db.session.delete(db.session.get(SimulationModel, simulation_id))
     db.session.commit()
     assert recorded_deletes() == [simulation_id]
-    removals = [failing_removal.remote(), ray.put(None)]
+    removals = [failing_removal.remote(), ray.put(True)]
     engine.cleaner = mock.Mock()
     engine.cleaner.delete.remote.side_effect = lambda sim_id, pages: removals.pop(0)
 
@@ -821,7 +821,7 @@ def test_a_removal_whose_event_was_dropped_is_taken_up_by_the_next_look(client, 
     db.session.delete(db.session.get(SimulationModel, simulation_id))
     db.session.commit()
     engine.cleaner = mock.Mock()
-    engine.cleaner.delete.remote.side_effect = lambda sim_id, pages: ray.put(None)
+    engine.cleaner.delete.remote.side_effect = lambda sim_id, pages: ray.put(True)
 
     engine.handle("DELETED", simulation_id, "DIRECT")
     engine.events.get(timeout=30)  # REMOVED, dropped
@@ -832,6 +832,24 @@ def test_a_removal_whose_event_was_dropped_is_taken_up_by_the_next_look(client, 
     assert engine.cleaner.delete.remote.call_count == 1
 
 
+def test_a_deleted_simulation_whose_id_may_come_again_is_kept_for_later(client, engine):
+    """The newest simulation deleted on SQLite: the cleaner keeps its objects, as the id comes again, and the
+    record stays so that a later look removes them
+    """
+    stored_simulation("older")
+    newest = stored_simulation("newest")
+    db.session.delete(db.session.get(SimulationModel, newest))
+    db.session.commit()
+    engine.cleaner = mock.Mock()
+    engine.cleaner.delete.remote.side_effect = lambda sim_id, pages: ray.put(False)
+
+    engine.handle("DELETED", newest, "DIRECT")
+    engine.handle(*engine.events.get(timeout=30))  # REMOVED, objects kept
+
+    assert recorded_deletes() == [newest]
+    assert not engine.removing_deleted
+
+
 def test_deletes_while_the_engine_was_away_are_removed_by_its_first_sweep(client, engine):
     """Deleted while no engine ran (or its event was lost): the record stays, the sweep finds it"""
     deleted = [stored_simulation(job_id) for job_id in ("first", "second")]
@@ -839,7 +857,7 @@ def test_deletes_while_the_engine_was_away_are_removed_by_its_first_sweep(client
         db.session.delete(db.session.get(SimulationModel, simulation_id))
     db.session.commit()
     engine.cleaner = mock.Mock()
-    engine.cleaner.delete.remote.side_effect = lambda sim_id, pages: ray.put(None)
+    engine.cleaner.delete.remote.side_effect = lambda sim_id, pages: ray.put(True)
 
     engine.sweep()
     engine.sweep()  # removals on their way are not requested again

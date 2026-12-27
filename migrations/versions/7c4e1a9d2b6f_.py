@@ -54,7 +54,7 @@ def upgrade():
     op.create_table(
         'DeletedSimulation',
         sa.Column('simulation_id', sa.Integer(), autoincrement=False, nullable=False),
-        sa.Column('deleted_at', sa.DateTime(timezone=True), server_default=sa.text('now()'), nullable=False),
+        sa.Column('deleted_at', sa.DateTime(timezone=True), server_default=sa.func.now(), nullable=False),
         sa.PrimaryKeyConstraint('simulation_id'),
     )
     if op.get_bind().dialect.name == "postgresql":

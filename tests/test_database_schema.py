@@ -10,7 +10,14 @@ from sqlalchemy import inspect, text
 
 from yaptide.application import create_app
 from yaptide.persistence.database import db
-from yaptide.persistence.models import prepare_database
+from yaptide.persistence.models import (
+    CelerySimulationModel,
+    DeletedSimulationModel,
+    SimulationModel,
+    YaptideUserModel,
+    prepare_database,
+)
+from yaptide.utils.enums import EntityState, InputType, SimulationType
 
 # the revision before the PageObject table
 PREVIOUS = "5003b9acb1f4"
@@ -62,6 +69,23 @@ def test_database_under_migrations_is_migrated(app):
     create_all.assert_not_called()
     assert inspect(db.engine).has_table("PageObject")
     assert version() == head()
+    # the migrated trigger and the table's defaults work on this database
+    user = YaptideUserModel(username="user", password_hash="hash")
+    db.session.add(user)
+    db.session.commit()
+    simulation = CelerySimulationModel(
+        job_id="deleted",
+        user_id=user.id,
+        input_type=InputType.FILES.value,
+        sim_type=SimulationType.SHIELDHIT.value,
+        title="deleted",
+        job_state=EntityState.COMPLETED.value,
+    )
+    db.session.add(simulation)
+    db.session.commit()
+    db.session.delete(db.session.get(SimulationModel, simulation.id))
+    db.session.commit()
+    assert [row.simulation_id for row in db.session.query(DeletedSimulationModel)] == [simulation.id]
 
 
 def test_preparing_twice_changes_nothing(app):

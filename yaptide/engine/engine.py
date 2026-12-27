@@ -162,18 +162,22 @@ class StorageCleaner:
     """Removes the objects of deleted simulations in storage, so the engine does not wait for it"""
 
     @staticmethod
-    def delete(simulation_id: int, pages: bool) -> None:
+    def delete(simulation_id: int, pages: bool) -> bool:
         """Removes what the tasks of a deleted simulation stored, its result pages too when pages is set; checks the
-        database again first, the call may have waited long behind others
+        database again first, the call may have waited long behind others. Returns False when the objects were kept
+        because the id may come again: the deleted simulation is to be looked at again later
         """
         with backend_app().app_context():
             try:
                 if not deleted_for_good(simulation_id):
+                    # a simulation with the id in the database owns its objects now: nothing to come back to
+                    in_use = db.session.query(SimulationModel.id).filter_by(id=simulation_id).first() is not None
                     logging.warning("Simulation %d is in the database or its id may come again, kept", simulation_id)
-                    return
+                    return in_use
             finally:
                 db.session.remove()
         result_storage.delete_simulation(simulation_id, pages=pages)
+        return True
 
 
 @dataclass
@@ -319,16 +323,20 @@ class Engine:
                 self.watch(ref, simulation_id, "REMOVED")
 
     def removed(self, simulation_id: int) -> None:
-        """A removal ended: the deleted simulation is forgotten, unless the removal failed, then the next look tries
-        again (within the hour, or at the next sweep)
+        """A removal ended: the deleted simulation is forgotten, unless the removal failed or its objects were kept,
+        then the next look tries again (within the hour, or at the next sweep)
         """
         ref = self.removing_deleted.pop(simulation_id, None)
         if ref is None:
             return
         try:
-            ray.get(ref)
+            done = ray.get(ref)
         except Exception:  # skipcq: PYL-W0703
             logging.exception("Removing the objects of deleted simulation %d failed, trying again later", simulation_id)
+            return
+        if not done:
+            # its id may come again (SQLite after the newest was deleted, Postgres restored from an older backup):
+            # kept until the id is taken by a new simulation, or is behind the newest one and can be removed
             return
         db.session.query(DeletedSimulationModel).filter_by(simulation_id=simulation_id).delete()
         db.session.commit()

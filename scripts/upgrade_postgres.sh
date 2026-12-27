@@ -5,6 +5,8 @@
 #   docker compose down                     stop the whole stack first (volumes are kept)
 #   scripts/upgrade_postgres.sh             dump the old data, start the new postgresql service, restore, compare
 #   docker compose up -d                    start the rest of the stack again
+# Run it from the new code (this compose file), the stack stopped. To go back: docker compose down, check out the
+# code from before the upgrade, docker compose up -d (it uses the old volume again).
 # The dump stays in the current directory (postgres-<old major>-<date>.sql). Takes POSTGRES_USER from the compose config.
 # Set OLD_POSTGRES_IMAGE for another old version (default postgres:16-alpine).
 set -euo pipefail
@@ -30,7 +32,8 @@ fail() {
 
 wait_ready() {
     for _ in $(seq 60); do
-        docker exec "$1" pg_isready -U "$DB_USER" -q 2>/dev/null && return
+        # over TCP: while a new data directory is initialised, the image runs a temporary server on the socket only
+        docker exec "$1" pg_isready -h 127.0.0.1 -U "$DB_USER" -q 2>/dev/null && return
         sleep 1
     done
     fail "$1 did not start, see: docker logs $1"
