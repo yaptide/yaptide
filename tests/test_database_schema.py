@@ -10,7 +10,14 @@ from sqlalchemy import inspect, text
 
 from yaptide.application import create_app
 from yaptide.persistence.database import db
-from yaptide.persistence.models import prepare_database
+from yaptide.persistence.models import (
+    CelerySimulationModel,
+    DeletedSimulationModel,
+    SimulationModel,
+    YaptideUserModel,
+    prepare_database,
+)
+from yaptide.utils.enums import EntityState, InputType, SimulationType
 
 # the revision before the PageObject table
 PREVIOUS = "5003b9acb1f4"
@@ -41,13 +48,17 @@ def test_new_database_gets_tables_and_is_marked_current(app):
     prepare_database()
 
     assert inspect(db.engine).has_table("PageObject")
+    assert inspect(db.engine).has_table("DeletedSimulation")
     assert version() == head()
 
 
 def test_database_under_migrations_is_migrated(app):
     """A table added by a migration is created by that migration, without clashing with the models"""
     db.create_all()
+    # the tables of the later migrations
     db.session.execute(text('DROP TABLE "PageObject"'))
+    db.session.execute(text('DROP TABLE "DeletedSimulation"'))
+    db.session.execute(text("DROP TRIGGER simulation_deleted"))
     db.session.commit()
     flask_migrate.stamp(revision=PREVIOUS)
 
@@ -58,6 +69,23 @@ def test_database_under_migrations_is_migrated(app):
     create_all.assert_not_called()
     assert inspect(db.engine).has_table("PageObject")
     assert version() == head()
+    # the migrated trigger and the table's defaults work on this database
+    user = YaptideUserModel(username="user", password_hash="hash")
+    db.session.add(user)
+    db.session.commit()
+    simulation = CelerySimulationModel(
+        job_id="deleted",
+        user_id=user.id,
+        input_type=InputType.FILES.value,
+        sim_type=SimulationType.SHIELDHIT.value,
+        title="deleted",
+        job_state=EntityState.COMPLETED.value,
+    )
+    db.session.add(simulation)
+    db.session.commit()
+    db.session.delete(db.session.get(SimulationModel, simulation.id))
+    db.session.commit()
+    assert [row.simulation_id for row in db.session.query(DeletedSimulationModel)] == [simulation.id]
 
 
 def test_preparing_twice_changes_nothing(app):
