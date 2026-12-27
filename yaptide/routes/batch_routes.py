@@ -33,6 +33,7 @@ from yaptide.routes.utils.utils import (
     get_clamped_ntasks_value,
 )
 from yaptide.utils.enums import EntityState, PlatformType
+from yaptide.utils.sim_utils import input_files_error
 
 
 class JobsBatch(Resource):
@@ -59,6 +60,10 @@ class JobsBatch(Resource):
 
         if input_type is None:
             return error_validation_response()
+
+        error_message = input_files_error(payload_dict=payload_dict, input_type=input_type)
+        if error_message:
+            return yaptide_response(message=error_message, code=400)
 
         # ensure the ntasks value is in allowed range
         payload_dict["ntasks"] = get_clamped_ntasks_value(payload_dict=payload_dict, ntasks=payload_dict["ntasks"])
