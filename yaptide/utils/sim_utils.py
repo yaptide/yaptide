@@ -13,9 +13,7 @@ from yaptide.utils.enums import InputType, SimulationType
 NSTAT_MATCH = r"NSTAT\s*\d*\s*\d*"
 
 
-def json_pages(
-    name: str, number: int, page: dict, values: np.ndarray, error: Optional[np.ndarray] = None  # skipcq: PYL-W0613
-) -> dict:
+def json_pages(_name: str, _number: int, page: dict, values: np.ndarray, _error: Optional[np.ndarray] = None) -> dict:
     """A merged page as JSON, values included (the error is left out: the JSON pages never had one)"""
     return result_format.json_page(page, values.tolist())
 
