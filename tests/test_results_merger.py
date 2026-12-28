@@ -515,7 +515,8 @@ def test_pages_not_averaged_have_no_error(tmp_path: Path, kind: AggregationType,
 
     manifest = results_merger.write_directory(files, tmp_path)
 
-    (estimator,) = manifest["estimators"]
+    assert len(manifest["estimators"]) == 1
+    estimator = manifest["estimators"][0]
     assert all(set(page["files"]) == set(result_format.FILES) for page in estimator["pages"])
 
 
