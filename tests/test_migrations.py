@@ -20,7 +20,7 @@ pytestmark = pytest.mark.skipif(not URI.startswith("postgresql"), reason="the mi
 
 # the revision before the data migrations, and the latest one
 BEFORE_DATA_MIGRATIONS = "4027fc5cbcb1"
-LATEST = "7c4e1a9d2b6f"
+LATEST = "aa684b60e683"
 
 
 @pytest.fixture
