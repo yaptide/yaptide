@@ -29,7 +29,7 @@ boto3 = "1.42.10"
 zstandard = "0.25.0"
 cryptography = "50.0.0"
 psycopg = {version = "3.2.13", extras = ["binary"]}
-yaptide-converter = { git = "https://github.com/yaptide/converter.git", rev = "97a099a28b29dc02bf65fb481dec2da2b4adc5fa"}
+yaptide-converter = { git = "https://github.com/yaptide/converter.git", rev = "ce80fc930aa323a70502315ff8c9b3732548028e"}
 ray = "2.61.0"
 
 [tool.poetry.group.test.dependencies]
