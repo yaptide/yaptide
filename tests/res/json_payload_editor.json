@@ -629,6 +629,7 @@
             "position": [0, 0, 0],
             "direction": [0, 0, 1],
             "energy": 150,
+            "energyUnit": "MeV",
             "energySpread": 1.5,
             "energyLowCutoff": 0,
             "energyHighCutoff": 1000,

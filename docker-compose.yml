@@ -1,6 +1,26 @@
 # this docker compose should be compatible also with older (<=v24) version of docker engine
 
 services:
+  # result pages (yaptide/persistence/result_storage.py); needs RESULTS_S3_ACCESS_KEY ("GK" + 24 hex),
+  # RESULTS_S3_SECRET_KEY and GARAGE_RPC_SECRET (64 hex each) in .env, see
+  # https://yaptide.github.io/for_developers/backend/docker-deployment/#result-storage; the key pair is fixed after the
+  # first start - a new secret for the same key id stops Garage from starting
+  garage:
+    image: dxflrs/garage:v2.6.0
+    container_name: yaptide_garage
+    restart: unless-stopped
+    command: ["/garage", "server", "--single-node", "--default-bucket"]
+    environment:
+      - GARAGE_RPC_SECRET=${GARAGE_RPC_SECRET:?set GARAGE_RPC_SECRET in .env, see https://yaptide.github.io/for_developers/backend/docker-deployment/#result-storage}
+      - GARAGE_DEFAULT_ACCESS_KEY=${RESULTS_S3_ACCESS_KEY:?set RESULTS_S3_ACCESS_KEY in .env, see https://yaptide.github.io/for_developers/backend/docker-deployment/#result-storage}
+      - GARAGE_DEFAULT_SECRET_KEY=${RESULTS_S3_SECRET_KEY:?set RESULTS_S3_SECRET_KEY in .env, see https://yaptide.github.io/for_developers/backend/docker-deployment/#result-storage}
+      - GARAGE_DEFAULT_BUCKET=yaptide-results
+    volumes:
+      - ./garage.toml:/etc/garage.toml:ro
+      - garage_meta:/var/lib/garage/meta
+      - garage_data:/var/lib/garage/data
+    # no ports are published: the browser reaches the bucket only through nginx, with signed links
+
   redis:
     image: redis:8-alpine
     container_name: yaptide_redis
@@ -9,16 +29,18 @@ services:
       test: ["CMD", "redis-cli", "ping"]
 
   postgresql:
-    image: postgres:16-alpine
+    # a new major version cannot read the data of the previous one: scripts/upgrade_postgres.sh moves it over
+    image: postgres:19-alpine
     container_name: yaptide_postgresql
     restart: unless-stopped
     environment:
       POSTGRES_DB: ${POSTGRES_DB:-yaptide_db}
       POSTGRES_USER: ${POSTGRES_USER:-yaptide_user}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-yaptide_password}
-      PGDATA: /var/lib/postgresql/data/pgdata
+    # since Postgres 18 the image keeps its data under /var/lib/postgresql/<major>/docker; the volume "data" holds
+    # the data of Postgres 16 and is no longer used (kept for a rollback, remove it once the upgrade is done)
     volumes:
-      - data:/var/lib/postgresql/data
+      - postgres:/var/lib/postgresql
     ports:
       - 5432:5432
     healthcheck:
@@ -31,6 +53,8 @@ services:
     image: yaptide_flask
     container_name: yaptide_flask
     restart: unless-stopped
+    # longer than gunicorn's 30 s graceful timeout, so a redeploy lets requests up to 30 s long finish
+    stop_grace_period: 40s
     environment:
       - CELERY_BROKER_URL=redis://yaptide_redis:6379/0
       - CELERY_RESULT_BACKEND=redis://yaptide_redis:6379/0
@@ -38,15 +62,28 @@ services:
       - KEYCLOAK_BASE_URL=${KEYCLOAK_BASE_URL:-}
       - KEYCLOAK_REALM=${KEYCLOAK_REALM:-}
       - BACKEND_EXTERNAL_URL=${BACKEND_EXTERNAL_URL:-}
+      # set both in production, otherwise every restart invalidates the update keys of running HPC jobs
+      - YAPTIDE_TOKEN_SECRET=${YAPTIDE_TOKEN_SECRET:-}
+      - YAPTIDE_REFRESH_TOKEN_SECRET=${YAPTIDE_REFRESH_TOKEN_SECRET:-}
+      # empty means sized to the machine, see gunicorn.conf.py
+      - GUNICORN_WORKERS=${GUNICORN_WORKERS:-}
+      - GUNICORN_TIMEOUT=${GUNICORN_TIMEOUT:-}
       # Local (username/password) users are disabled unless explicitly enabled, so that
       # Keycloak-authenticated deployments (yap-dev, yaptide) do not expose /auth/register and /auth/login.
       - ENABLE_LOCAL_USERS=${ENABLE_LOCAL_USERS:-false}
       - FLASK_SQLALCHEMY_DATABASE_URI=postgresql+psycopg://${POSTGRES_USER:-yaptide_user}:${POSTGRES_PASSWORD:-yaptide_password}@postgresql:5432/${POSTGRES_DB:-yaptide_db}
+      # result pages go to the garage service; the browser's signed links point to BACKEND_EXTERNAL_URL
+      - RESULTS_S3_BUCKET=yaptide-results
+      - RESULTS_S3_ENDPOINT=http://garage:3900
+      - RESULTS_S3_ACCESS_KEY=${RESULTS_S3_ACCESS_KEY:?set RESULTS_S3_ACCESS_KEY in .env, see https://yaptide.github.io/for_developers/backend/docker-deployment/#result-storage}
+      - RESULTS_S3_SECRET_KEY=${RESULTS_S3_SECRET_KEY:?set RESULTS_S3_SECRET_KEY in .env, see https://yaptide.github.io/for_developers/backend/docker-deployment/#result-storage}
     depends_on:
       redis:
         condition: service_healthy
       postgresql:
         condition: service_healthy
+      garage:
+        condition: service_started
 
   yaptide_simulation_worker:
     build:
@@ -55,8 +92,12 @@ services:
     image: yaptide_simulation_worker
     container_name: yaptide_simulation_worker
     restart: unless-stopped
+    # the engine runs as the main process, an init reaps the Ray processes it does not wait for
+    init: true
     volumes:
       - simulators:/simulators:rw
+    # Ray's object store lives in /dev/shm; it carries only the simulation input, the results go through storage
+    shm_size: 1gb
     deploy:
       resources:
         limits:
@@ -64,17 +105,30 @@ services:
           cpus: ${MAX_CORES-1.0}
     env_file: .env
     environment:
-      - CELERY_BROKER_URL=redis://yaptide_redis:6379/0
-      - CELERY_RESULT_BACKEND=redis://yaptide_redis:6379/0
-      - BACKEND_INTERNAL_URL=http://yaptide_flask:6000
-      - LOG_LEVEL_ROOT=${LOG_LEVEL_ROOT:-WARNING}
+      - LOG_LEVEL_ROOT=${LOG_LEVEL_ROOT:-INFO}
+      # the engine reads and writes simulations in the same database as Flask
+      - FLASK_SQLALCHEMY_DATABASE_URI=postgresql+psycopg://${POSTGRES_USER:-yaptide_user}:${POSTGRES_PASSWORD:-yaptide_password}@postgresql:5432/${POSTGRES_DB:-yaptide_db}
+      # simulation tasks run at once; empty means one per core the container may use (MAX_CORES)
+      - RAY_NUM_CPUS=${RAY_NUM_CPUS:-}
+      # a RAY_AUTH_TOKEN in .env (env_file) is used when set; an empty one here would hide the generated token
+      - RAY_AUTH_MODE=token
+      - PYTHONPATH=/usr/local/app
+      # the same storage as yaptide_flask: tasks pass their result files to the merge through it, the merge stores
+      # the pages
+      - RESULTS_S3_BUCKET=yaptide-results
+      - RESULTS_S3_ENDPOINT=http://garage:3900
+      - RESULTS_S3_ACCESS_KEY=${RESULTS_S3_ACCESS_KEY:?set RESULTS_S3_ACCESS_KEY in .env, see https://yaptide.github.io/for_developers/backend/docker-deployment/#result-storage}
+      - RESULTS_S3_SECRET_KEY=${RESULTS_S3_SECRET_KEY:?set RESULTS_S3_SECRET_KEY in .env, see https://yaptide.github.io/for_developers/backend/docker-deployment/#result-storage}
+    # no ports are published: nothing outside this container talks to Ray
     healthcheck:
-      test: ["CMD-SHELL", "celery --app yaptide.celery.simulation_worker inspect ping"]
+      # GCS answering is not enough: without the raylet no task can run, while the container keeps running
+      test: ["CMD-SHELL", "ray health-check --address localhost:6379 && grep -qx raylet /proc/[0-9]*/comm"]
     depends_on:
-      redis:
-        condition: service_healthy
+      # Flask prepares the database schema before it reports healthy
       yaptide_flask:
         condition: service_healthy
+      garage:
+        condition: service_started
 
   yaptide_helper_worker:
     build:
@@ -122,5 +176,7 @@ services:
 
 
 volumes:
-  data:
+  postgres:
   simulators:
+  garage_meta:
+  garage_data:

@@ -6,12 +6,11 @@ authors = []
 readme = "README.md"
 
 [tool.poetry.dependencies]
-python = ">=3.10,<3.13"
+python = ">=3.11,<3.14"
 celery = "5.5.3"
 click = "8.1.8"
 decorator = "5.2.1"
 environs = "14.4.0"
-eventlet = "0.40.4"
 fabric = "3.2.2"
 flask-restful = "0.3.10"
 flask-sqlalchemy = "3.1.1"
@@ -19,16 +18,19 @@ flask-swagger-ui = "5.32.12"
 flask-cors = "6.0.2"
 flask-migrate = "4.1.0"
 flask = "3.1.3"
+gunicorn = "26.2.0"
 pyjwt = "2.10.1"
-pymchelper = "2.8.5"
+pymchelper = "2.10.0"
 redis = "6.4.0"
 requests = "2.33.0"
 sqlalchemy = "2.0.51"
 werkzeug = "3.1.8"
 boto3 = "1.42.10"
+zstandard = "0.25.0"
 cryptography = "50.0.0"
 psycopg = {version = "3.2.13", extras = ["binary"]}
-yaptide-converter = { git = "https://github.com/yaptide/converter.git", branch = "handle-heavy-ions" }
+yaptide-converter = { git = "https://github.com/yaptide/converter.git", rev = "ce80fc930aa323a70502315ff8c9b3732548028e"}
+ray = "2.61.0"
 
 [tool.poetry.group.test.dependencies]
 pytest-flask = "1.3.0"
@@ -39,6 +41,7 @@ pre-commit = "4.3.0"
 pytest-dotenv = "0.5.2"
 black = "26.5.1"
 pytest-rerunfailures = "^16.0"
+moto = {version = "5.1.18", extras = ["s3"]}
 
 
 [build-system]

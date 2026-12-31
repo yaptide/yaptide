@@ -8,6 +8,7 @@ from yaptide.persistence.db_methods import (
 )
 from yaptide.routes.utils.response_templates import yaptide_response
 from yaptide.routes.utils.tokens import decode_auth_token
+from yaptide.routes.utils.utils import update_state_from_tasks
 
 
 class TasksResource(Resource):
@@ -48,5 +49,8 @@ class TasksResource(Resource):
             return yaptide_response(message=f"Task {payload_dict['task_id']} does not exist", code=400)
 
         update_task_state(task=task, update_dict=payload_dict["update_dict"])
+        # most reports carry only progress; the state of the simulation depends only on the states of its tasks
+        if "task_state" in payload_dict["update_dict"]:
+            update_state_from_tasks(simulation)
 
         return yaptide_response(message="Task updated", code=202)

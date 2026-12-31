@@ -11,7 +11,7 @@ from yaptide.persistence.models import SimulationModel, UserModel
 from yaptide.routes.utils.decorators import requires_auth
 from yaptide.routes.utils.response_templates import error_validation_response, yaptide_response
 from yaptide.persistence.db_methods import delete_object_from_db, fetch_simulation_by_job_id
-from yaptide.utils.enums import EntityState
+from yaptide.utils.enums import EntityState, PlatformType
 
 DEFAULT_PAGE_SIZE = 6  # default number of simulations per page
 DEFAULT_PAGE_IDX = 1  # default page index
@@ -124,14 +124,20 @@ class UserSimulations(Resource):
                 message="Unauthorized: You do not have permission to delete this simulation", code=401
             )
 
-        # Simulation has to be completed/cancelled before deleting it.
-        if simulation.job_state in (EntityState.UNKNOWN.value, EntityState.PENDING.value, EntityState.RUNNING.value):
+        # Simulation has to be completed/cancelled before deleting it. A direct one also while merging: the engine's
+        # merge would store pages after the others were removed. An HPC merge's late upload finds no simulation, and
+        # one stuck merging could not be deleted when its cluster cannot be reached to cancel it
+        busy = [EntityState.UNKNOWN.value, EntityState.PENDING.value, EntityState.RUNNING.value]
+        if simulation.platform == PlatformType.DIRECT.value:
+            busy += [EntityState.MERGING_QUEUED.value, EntityState.MERGING_RUNNING.value]
+        if simulation.job_state in busy:
             return yaptide_response(
                 message=f"""Simulation with job_id={job_id} is currently running.
                   Please cancel simulation or wait for it to finish""",
                 code=403,
             )
 
+        # its objects in storage the engine removes afterwards, told by the database (yaptide/persistence/models.py)
         delete_object_from_db(simulation)
         return yaptide_response(message=f"Simulation with job_id={job_id} successfully deleted from database", code=200)
 

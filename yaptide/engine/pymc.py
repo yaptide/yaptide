@@ -1,21 +1,21 @@
 import logging
 import os
 import re
+import signal
 import subprocess
 import tempfile
 import threading
+import time
 import math
 from datetime import datetime
 from pathlib import Path
-from typing import List, Optional, Protocol
+from typing import Callable, Optional, Protocol
 
 from pymchelper.executor.options import SimulationSettings, SimulatorType
 from pymchelper.executor.runner import Runner
-from pymchelper.input_output import frompattern
 
 from yaptide.batch.watcher import COMPLETE_MATCH, REQUESTED_MATCH, RUN_MATCH, log_generator
-from yaptide.celery.utils.progress.fluka_monitor import TaskDetails, read_fluka_out_file
-from yaptide.celery.utils.requests import send_task_update
+from yaptide.engine.progress.fluka_monitor import TaskDetails, read_fluka_out_file
 from yaptide.utils.enums import EntityState
 
 
@@ -58,25 +58,6 @@ def command_to_run_shieldhit(dir_path: Path, task_id: int) -> list[str]:
     return command_as_list
 
 
-def get_shieldhit_estimators(dir_path: Path) -> dict:
-    """Function to get estimators from SHIELD-HIT12A output files."""
-    estimators_dict = {}
-
-    matching_files = list(dir_path.glob("*.bdo"))
-    if len(matching_files) == 0:
-        logging.error("No *.bdo files found in %s", dir_path)
-        return estimators_dict
-
-    logging.debug("Found %d *.bdo files in %s", len(matching_files), dir_path)
-    files_pattern_pattern = str(dir_path / "*.bdo")
-    estimators_list = frompattern(pattern=files_pattern_pattern)
-    for estimator in estimators_list:
-        logging.debug("Appending estimator for %s", estimator.file_corename)
-        estimators_dict[estimator.file_corename] = estimator
-
-    return estimators_dict
-
-
 def command_to_run_fluka(dir_path: Path, task_id: int) -> list[str]:
     """Function to create command to run FLUKA."""
     input_file = next(dir_path.glob("*.inp"), None)
@@ -113,94 +94,62 @@ def update_rng_seed_in_fluka_file(input_file: Path, task_id: int) -> None:
     update_fluka_function(str(input_file.resolve()), random_seed)
 
 
-def execute_simulation_subprocess(dir_path: Path, command_as_list: list[str]) -> tuple[bool, str, str]:
-    """Function to execute simulation subprocess."""
-    process_exit_success: bool = True
-    command_stdout: str = ""
-    command_stderr: str = ""
+class TaskTimeLimitExceeded(RuntimeError):
+    """The simulator ran longer than a task may; it was killed"""
+
+
+def execute_simulation_subprocess(
+    dir_path: Path, command_as_list: list[str], seconds_limit: Optional[float] = None
+) -> tuple[bool, str, str]:
+    """Runs the simulator and returns whether it succeeded, with its output
+
+    A cancel of the task interrupts the wait (Ray raises KeyboardInterrupt in it), and the simulator is then killed
+    with every process it started. Ray's force cancel would kill the whole worker process instead, which can also
+    take down a task of another simulation just handed to that worker. A simulator still running after seconds_limit
+    is killed the same way and TaskTimeLimitExceeded raised, whatever it reported meanwhile.
+    """
     try:
-        completed_process = subprocess.run(
-            command_as_list, check=True, cwd=str(dir_path), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
-        )
-        logging.info("simulation subprocess with return code %d finished", completed_process.returncode)
-
-        # Capture stdout and stderr
-        command_stdout = completed_process.stdout
-        command_stderr = completed_process.stderr
-
-        process_exit_success = True
-
-        # Log stdout and stderr using logging
-        logging.info("Command Output:\n%s", command_stdout)
-        logging.info("Command Error Output:\n%s", command_stderr)
-    except subprocess.CalledProcessError as e:
-        process_exit_success = False
-        # If the command exits with a non-zero status
-        logging.error(
-            "Command Error: %sSTD OUT: %s\nExecuted Command: %s", e.stderr, e.stdout, " ".join(command_as_list)
+        # its own process group, so the processes it starts (e.g. rfluka's) die with it
+        process = subprocess.Popen(
+            command_as_list,
+            cwd=str(dir_path),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            start_new_session=True,
         )
     except Exception as e:  # skipcq: PYL-W0703
-        process_exit_success = False
         logging.error("Exception while running simulation: %s", e)
+        return False, "", ""
+    deadline = None if seconds_limit is None else time.monotonic() + seconds_limit
+    try:
+        # short waits, so a cancel interrupts it at once
+        while True:
+            try:
+                command_stdout, command_stderr = process.communicate(timeout=1)
+                break
+            except subprocess.TimeoutExpired:
+                if deadline is not None and time.monotonic() > deadline:
+                    raise TaskTimeLimitExceeded(
+                        f"the simulator ran longer than {seconds_limit:g} s and was killed"
+                    ) from None
+    finally:
+        if process.poll() is None:
+            os.killpg(process.pid, signal.SIGKILL)
+            process.wait()
 
-    return process_exit_success, command_stdout, command_stderr
-
-
-def get_fluka_estimators(dir_path: Path) -> dict:
-    """Function to get estimators from FLUKA output files."""
-    estimators_dict = {}
-
-    matching_files = list(dir_path.glob("*_fort.*"))
-    if len(matching_files) == 0:
-        logging.error("No *_fort.* files found in %s", dir_path)
-        return estimators_dict
-
-    logging.debug("Found %d *_fort.* files in %s", len(matching_files), dir_path)
-    files_pattern_pattern = str(dir_path / "*_fort.*")
-    estimators_list = frompattern(pattern=files_pattern_pattern)
-    for estimator in estimators_list:
-        logging.debug("Appending estimator for %s", estimator.file_corename)
-
-        estimators_dict[estimator.file_corename] = estimator
-
-    return estimators_dict
-
-
-def average_values(base_values: List[float], new_values: List[float], count: int) -> List[float]:
-    """Average two lists of values"""
-    return [sum(x) / (count + 1) for x in zip(map(lambda x: x * count, base_values), new_values)]
-
-
-def average_estimators(base_list: list[dict], list_to_add: list[dict], averaged_count: int) -> list:
-    """Averages estimators from two dicts"""
-    logging.debug("Averaging estimators - already averaged: %d", averaged_count)
-    for est_i, estimator_dict in enumerate(list_to_add):
-        # check if estimator names are the same and if not, find matching estimator's index in base_list
-        if estimator_dict["name"] != base_list[est_i]["name"]:
-            est_i = next((i for i, item in enumerate(base_list) if item["name"] == estimator_dict["name"]), None)
-        logging.debug("Averaging estimator %s", estimator_dict["name"])
-        for page_i, page_dict in enumerate(estimator_dict["pages"]):
-            # check if page numbers are the same and if not, find matching page's index in base_list
-            if page_dict["metadata"]["page_number"] != base_list[est_i]["pages"][page_i]["metadata"]["page_number"]:
-                page_i = next(
-                    (
-                        i
-                        for i, item in enumerate(base_list[est_i]["pages"])
-                        if item["metadata"]["page_number"] == page_dict["metadata"]["page_number"]
-                    ),
-                    None,
-                )
-
-            base_list[est_i]["pages"][page_i]["data"]["values"] = average_values(
-                base_list[est_i]["pages"][page_i]["data"]["values"], page_dict["data"]["values"], averaged_count
-            )
-
-            logging.debug(
-                "Averaged page %s with %d elements",
-                page_dict["metadata"]["page_number"],
-                len(page_dict["data"]["values"]),
-            )
-    return base_list
+    if process.returncode != 0:
+        logging.error(
+            "Command Error: %sSTD OUT: %s\nExecuted Command: %s",
+            command_stderr,
+            command_stdout,
+            " ".join(command_as_list),
+        )
+        return False, command_stdout, command_stderr
+    logging.info("simulation subprocess with return code %d finished", process.returncode)
+    logging.debug("Command Output:\n%s", command_stdout)
+    logging.debug("Command Error Output:\n%s", command_stderr)
+    return True, command_stdout, command_stderr
 
 
 # skipcq:  PY-R1000
@@ -209,7 +158,7 @@ def read_shieldhit_file(
     filepath: Path,
     simulation_id: int,
     task_id: int,
-    update_key: str,
+    report: Callable[[dict], None],
     max_wait_for_file_seconds: float = 20,
     max_idle_seconds: float = 5 * 60,
     update_interval_seconds: float = 2,
@@ -226,7 +175,7 @@ def read_shieldhit_file(
         filepath: Path to the log file to monitor.
         simulation_id: Simulation ID.
         task_id: Task ID.
-        update_key: Simulation auth token for backend updates.
+        report: Called with every task state update, e.g. the engine collecting them.
         max_wait_for_file_seconds: Maximum time to wait for the log file to be created
             before marking the task as FAILED.
         max_idle_seconds: Maximum time to wait for new data before marking the task as FAILED.
@@ -257,8 +206,11 @@ def read_shieldhit_file(
         # if logfile was not created in the first max_wait_for_file_seconds, task is marked as failed
         if logfile is None:
             logging.error("Log file for task %d not found", task_id)
-            up_dict = {"task_state": EntityState.FAILED.value, "end_time": datetime.utcnow().isoformat(sep=" ")}
-            send_task_update(simulation_id, task_id, update_key, up_dict)
+            up_dict = {
+                "task_state": EntityState.FAILED.value,
+                "end_time": datetime.utcnow().isoformat(sep=" ", timespec="microseconds"),
+            }
+            report(up_dict)
             return
         logging.debug("Log file for task %d found", task_id)
 
@@ -300,7 +252,7 @@ def read_shieldhit_file(
                     logging.error("Cannot parse estimated time in line: %s", line.rstrip())
                 up_dict = {"simulated_primaries": simulated_primaries, "estimated_time": estimated_seconds}
                 logging.debug("Sending update for task %d, simulated primaries %d", task_id, simulated_primaries)
-                send_task_update(simulation_id, task_id, update_key, up_dict)
+                report(up_dict)
 
             elif re.search(REQUESTED_MATCH, line):
                 logging.debug("Found REQUESTED_MATCH in line: %s for file: %s and task: %d ", line, filepath, task_id)
@@ -310,21 +262,21 @@ def read_shieldhit_file(
                 requested_primaries = int(splitted[1])
                 up_dict = {
                     "simulated_primaries": 0,
-                    "start_time": utc_now.isoformat(sep=" "),
+                    "start_time": utc_now.isoformat(sep=" ", timespec="microseconds"),
                     "task_state": EntityState.RUNNING.value,
                 }
                 logging.debug("Sending update for task %d", task_id)
-                send_task_update(simulation_id, task_id, update_key, up_dict)
+                report(up_dict)
             elif re.search(COMPLETE_MATCH, line):
                 logging.debug("Found COMPLETE_MATCH in line: %s for file: %s and task: %d ", line, filepath, task_id)
                 logging.info("Parsing log file for task %d finished", task_id)
                 up_dict = {
                     "simulated_primaries": simulated_primaries,
-                    "end_time": utc_now.isoformat(sep=" "),
+                    "end_time": utc_now.isoformat(sep=" ", timespec="microseconds"),
                     "task_state": EntityState.COMPLETED.value,
                 }
                 logging.info("Sending final update for task %d, simulated primaries %d", task_id, simulated_primaries)
-                send_task_update(simulation_id, task_id, update_key, up_dict)
+                report(up_dict)
                 return
 
         if not event.is_set():
@@ -334,12 +286,18 @@ def read_shieldhit_file(
             )
     except TimeoutError as err:
         logging.error("Simulation watcher %d timed out: %s", task_id, err)
-        up_dict = {"task_state": EntityState.FAILED.value, "end_time": datetime.utcnow().isoformat(sep=" ")}
-        send_task_update(simulation_id, task_id, update_key, up_dict)
+        up_dict = {
+            "task_state": EntityState.FAILED.value,
+            "end_time": datetime.utcnow().isoformat(sep=" ", timespec="microseconds"),
+        }
+        report(up_dict)
     except Exception as err:  # skipcq: PYL-W0703
         logging.error("Error while monitoring log file for task %d: %s", task_id, err)
-        up_dict = {"task_state": EntityState.FAILED.value, "end_time": datetime.utcnow().isoformat(sep=" ")}
-        send_task_update(simulation_id, task_id, update_key, up_dict)
+        up_dict = {
+            "task_state": EntityState.FAILED.value,
+            "end_time": datetime.utcnow().isoformat(sep=" ", timespec="microseconds"),
+        }
+        report(up_dict)
     finally:
         if logfile is not None:
             logfile.close()
@@ -350,7 +308,7 @@ def read_fluka_file(
     dirpath: Path,
     simulation_id: int,
     task_id: int,
-    update_key: str,
+    report: Callable[[dict], None],
     max_wait_for_file_seconds: float = 20,
     max_idle_seconds: float = 5 * 60,
     update_interval_seconds: float = 2,
@@ -367,7 +325,7 @@ def read_fluka_file(
         dirpath: Path to the directory containing the log file to monitor.
         simulation_id: Simulation ID.
         task_id: Task ID.
-        update_key: Simulation auth token for backend updates.
+        report: Called with every task state update, e.g. the engine collecting them.
         max_wait_for_file_seconds: Maximum time to wait for the log file to be created
             before marking the task as FAILED.
         max_idle_seconds: Maximum time to wait for new data before marking the task as FAILED.
@@ -407,8 +365,11 @@ def read_fluka_file(
         # if logfile was not created in the first max_wait_for_file_seconds, task is marked as failed
         if logfile is None:
             logging.error("Log file for task %d not found", task_id)
-            up_dict = {"task_state": EntityState.FAILED.value, "end_time": datetime.utcnow().isoformat(sep=" ")}
-            send_task_update(simulation_id, task_id, update_key, up_dict)
+            up_dict = {
+                "task_state": EntityState.FAILED.value,
+                "end_time": datetime.utcnow().isoformat(sep=" ", timespec="microseconds"),
+            }
+            report(up_dict)
             return
         logging.debug("Log file for task %d found", task_id)
 
@@ -422,17 +383,23 @@ def read_fluka_file(
             event,
             loglines,
             update_interval_seconds=update_interval_seconds,
-            details=TaskDetails(simulation_id, task_id, update_key),
+            details=TaskDetails(simulation_id, task_id, report),
             verbose=logging_level <= logging.INFO,
         )
     except TimeoutError as err:
         logging.error("Simulation watcher %d timed out: %s", task_id, err)
-        up_dict = {"task_state": EntityState.FAILED.value, "end_time": datetime.utcnow().isoformat(sep=" ")}
-        send_task_update(simulation_id, task_id, update_key, up_dict)
+        up_dict = {
+            "task_state": EntityState.FAILED.value,
+            "end_time": datetime.utcnow().isoformat(sep=" ", timespec="microseconds"),
+        }
+        report(up_dict)
     except Exception as err:  # skipcq: PYL-W0703
         logging.error("Error while monitoring log file for task %d: %s", task_id, err)
-        up_dict = {"task_state": EntityState.FAILED.value, "end_time": datetime.utcnow().isoformat(sep=" ")}
-        send_task_update(simulation_id, task_id, update_key, up_dict)
+        up_dict = {
+            "task_state": EntityState.FAILED.value,
+            "end_time": datetime.utcnow().isoformat(sep=" ", timespec="microseconds"),
+        }
+        report(up_dict)
     finally:
         if logfile is not None:
             logfile.close()

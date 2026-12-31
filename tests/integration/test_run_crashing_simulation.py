@@ -5,23 +5,9 @@ import pytest  # skipcq: PY-W2000
 from time import sleep
 from flask import Flask
 
-# skipcq: PY-W2000
-from celery.contrib.pytest import (
-    celery_app,
-    celery_worker,
-    celery_enable_logging,
-    celery_config,
-    celery_parameters,
-    use_celery_app_trap,
-    celery_includes,
-    celery_worker_pool,
-)
-
 
 @pytest.mark.usefixtures("live_server", "live_server_win")
 def test_run_simulation_with_flask_crashing(
-    celery_app,
-    celery_worker,
     client: Flask,
     db_good_username: str,
     db_good_password: str,
@@ -29,6 +15,7 @@ def test_run_simulation_with_flask_crashing(
     modify_tmpdir,
     add_simulators_to_path_variable,
     shieldhit_binary_installed,
+    direct_engine,
 ):
     """Test we can run simulations"""
     client.put(
@@ -81,7 +68,7 @@ def test_run_simulation_with_flask_crashing(
 
         # lets ensure that the keys contain only message, job_state and job_tasks_status
         # and that there is no results, logfiles and input files here
-        assert set(jobs_data.keys()) == {"message", "job_state", "job_tasks_status"}
+        assert set(jobs_data.keys()) == {"message", "job_state", "job_tasks_status", "job_tasks_summary"}
         assert len(jobs_data["job_tasks_status"]) == payload_dict_with_broken_input["ntasks"]
         logging.debug("Job state: %s", jobs_data["job_state"])
         for i, task_status in enumerate(jobs_data["job_tasks_status"]):
