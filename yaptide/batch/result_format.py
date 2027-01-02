@@ -9,6 +9,12 @@ too: numpy and zstandard are used when there, gzip (zlib) otherwise. A page is t
   empty), so sparse results take little space even without compression; each chunk is compressed with zstd, or with
   gzip where zstandard is missing (a cluster's Python), whose output is some 50 times smaller than the raw values.
 
+An averaged page merged from more than one task also has its error, the same way, as a second array under error/
+(error/zarr.json, error/c/0): one value per bin, the standard error or the standard deviation of the tasks' values
+that its attributes name (attributes.yaptide_error); the page's own attributes name it too, so a reader knows the error
+is there without asking for it. Zarr v3 lets only groups have children, so the error is opened by its own prefix
+(<page prefix>error/), as an array of its own, not as a child of the page's array.
+
 Any Zarr v3 reader opens the prefix (zarr-python, zarrita.js in the browser): one signed link per object. The values
 are flat, in the order pymchelper keeps them (Page.data_raw), as the JSON pages had them; a page of dimension 0 has one
 value.
@@ -38,6 +44,9 @@ FORMAT = "zarr-v3"
 METADATA_FILE = "zarr.json"
 SHARD_FILE = "c/0"
 FILES = (METADATA_FILE, SHARD_FILE)
+# the error of a page's values, a Zarr array of its own under the page's prefix
+ERROR_PREFIX = "error/"
+ERROR_FILES = tuple(ERROR_PREFIX + name for name in FILES)
 # values per chunk (65536 float32 = 256 KiB)
 CHUNK_ITEMS = 65536
 # what the values are stored as: a Monte Carlo result has far fewer significant digits than float32's 7
@@ -98,8 +107,8 @@ def compressor_and_codec(compress: bool) -> tuple:
     return GzipCompressor(), GzipCompressor.codec
 
 
-def metadata(page: dict, count: int, codec: Optional[dict]) -> dict:
-    """zarr.json of a page of count values, its chunks compressed with codec (none: raw)"""
+def metadata(count: int, codec: Optional[dict], attributes: dict) -> dict:
+    """zarr.json of an array of count values, its chunks compressed with codec (none: raw)"""
     inner = chunk_items(count)
     codecs = [BYTES_CODEC]
     if codec:
@@ -124,7 +133,7 @@ def metadata(page: dict, count: int, codec: Optional[dict]) -> dict:
                 },
             }
         ],
-        "attributes": {"yaptide_page": page},
+        "attributes": attributes,
     }
 
 
@@ -148,15 +157,35 @@ def shard(data: bytes, inner: int, compressor) -> bytes:
     return b"".join(body) + b"".join(struct.pack("<QQ", *entry) for entry in index)
 
 
-def page_files(page: dict, values: Sequence[float], compress: bool = True) -> dict:
-    """The objects of a page: name -> bytes; page is the page as the UI reads it, without its values"""
+def array_files(attributes: dict, values: Sequence[float], compress: bool) -> dict:
+    """The objects of one array of values: zarr.json with the attributes, and the shard unless there are no values"""
     data = float32_bytes(values)
     count = len(data) // ITEM_SIZE
     compressor, codec = compressor_and_codec(compress)
-    meta = metadata(page, count, codec)
+    meta = metadata(count, codec, attributes)
     files = {METADATA_FILE: json.dumps(meta).encode()}
     if count:
         files[SHARD_FILE] = shard(data, chunk_items(count), compressor)
+    return files
+
+
+def page_files(
+    page: dict,
+    values: Sequence[float],
+    compress: bool = True,
+    error: Optional[Sequence[float]] = None,
+    error_type: Optional[str] = None,
+) -> dict:
+    """The objects of a page: name -> bytes; page is the page as the UI reads it, without its values. With an error
+    (one value per value, of the kind error_type names) the page also has the error's objects, under ERROR_PREFIX.
+    """
+    attributes = {"yaptide_page": page}
+    if error is not None:
+        attributes["yaptide_error"] = error_type
+    files = array_files(attributes, values, compress)
+    if error is not None:
+        error_files = array_files({"yaptide_error": error_type}, error, compress)
+        files.update({ERROR_PREFIX + name: body for name, body in error_files.items()})
     return files
 
 
@@ -171,10 +200,8 @@ def content_type(name: str) -> str:
     return "application/json" if name == METADATA_FILE else "application/octet-stream"
 
 
-def read_page(files: dict) -> tuple:
-    """A page's objects (name -> bytes) back to the page without values and its values (a list of floats); a page
-    compressed with zstd needs zstandard (gzip needs nothing). Reads the pages written here, not every Zarr array.
-    """
+def read_array(files: dict) -> tuple:
+    """An array's objects (name -> bytes) back to its zarr.json and its values (a list of floats)"""
     meta = json.loads(files[METADATA_FILE])
     count = meta["shape"][0]
     config = meta["codecs"][0]["configuration"]
@@ -200,9 +227,44 @@ def read_page(files: dict) -> tuple:
                 continue
             chunk = body[offset : offset + size]
             data += decompress(chunk) if decompress else chunk
-    return meta["attributes"]["yaptide_page"], float32_values(bytes(data[: count * ITEM_SIZE]))
+    return meta, float32_values(bytes(data[: count * ITEM_SIZE]))
 
 
-def json_page(page: dict, values: list) -> dict:
-    """The page as the JSON pages had it, values included"""
-    return dict(page, data=dict(page["data"], values=values))
+def read_page(files: dict) -> tuple:
+    """A page's objects (name -> bytes) back to the page without values and its values (a list of floats); a page
+    compressed with zstd needs zstandard (gzip needs nothing). Reads the pages written here, not every Zarr array.
+    """
+    meta, values = read_array(files)
+    return meta["attributes"]["yaptide_page"], values
+
+
+def read_error(files: dict) -> Optional[tuple]:
+    """The error of a page from its objects (name -> bytes): its kind (stderr, stddev) and its values (a list of
+    floats); None for a page without an error
+    """
+    if ERROR_PREFIX + METADATA_FILE not in files:
+        return None
+    meta, values = read_array({name[len(ERROR_PREFIX) :]: body for name, body in files.items() if name in ERROR_FILES})
+    return meta["attributes"]["yaptide_error"], values
+
+
+def json_page(page: dict, values: list, error: Optional[tuple] = None) -> dict:
+    """The page as the JSON pages had it, values included; a page's error (its kind and values, as read_error gives
+    them) goes along under data.error, so that the page converted back (page_files_from_json) keeps it
+    """
+    data = dict(page["data"], values=values)
+    if error is not None:
+        kind, error_values = error
+        data["error"] = {"type": kind, "values": error_values}
+    return dict(page, data=data)
+
+
+def page_files_from_json(page_dict: dict, compress: bool = True) -> dict:
+    """The objects of a page that came as JSON (json_page), its values and error included"""
+    data = dict(page_dict["data"])
+    values = data.pop("values")
+    error = data.pop("error", None)
+    page = dict(page_dict, data=data)
+    if error is None:
+        return page_files(page, values, compress)
+    return page_files(page, values, compress, error["values"], error["type"])

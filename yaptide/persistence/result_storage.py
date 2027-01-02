@@ -13,6 +13,7 @@ A bucket is required: RESULTS_S3_BUCKET, RESULTS_S3_ENDPOINT, RESULTS_S3_ACCESS_
 
 import base64
 import hashlib
+import json
 import logging
 import os
 import re
@@ -123,15 +124,24 @@ def put_page_files(prefix: str, files: dict[str, bytes]) -> int:
     return sum(len(body) for body in files.values())
 
 
-def get_page_files(prefix: str) -> dict[str, bytes]:
-    """The objects of a page: name -> body; a page without values has no shard"""
-    files = {}
-    for name in result_format.FILES:
+def _get_objects(prefix: str, names: tuple[str, ...], files: dict[str, bytes]) -> None:
+    """Adds the objects of the names under the prefix to files; the first must be there, the others may be missing"""
+    for name in names:
         try:
             files[name] = _internal().get_object(Bucket=bucket(), Key=prefix + name)["Body"].read()
         except ClientError as error:
-            if name == result_format.METADATA_FILE or not _not_found(error):
+            if name == names[0] or not _not_found(error):
                 raise
+
+
+def get_page_files(prefix: str) -> dict[str, bytes]:
+    """The objects of a page: name -> body. A page without values has no shard; an averaged page merged from more
+    than one task also has its error (result_format.ERROR_FILES), which its zarr.json names
+    """
+    files: dict[str, bytes] = {}
+    _get_objects(prefix, result_format.FILES, files)
+    if "yaptide_error" in json.loads(files[result_format.METADATA_FILE]).get("attributes", {}):
+        _get_objects(prefix, result_format.ERROR_FILES, files)
     return files
 
 

@@ -418,10 +418,7 @@ def zarr_copy(result_storage, page) -> tuple[str, dict[str, bytes]]:
     gets the same prefix and objects (a repeated copy finds them, also after move-pages-to-postgres brought the page
     back as float32 JSON), while another page, or the page changed since, gets another one
     """
-    page_dict = json.loads(gzip.decompress(page.compressed_data))
-    data = dict(page_dict["data"])
-    values = data.pop("values")
-    files = result_format().page_files(dict(page_dict, data=data), values)
+    files = result_format().page_files_from_json(json.loads(gzip.decompress(page.compressed_data)))
     # names a copy, not a security measure
     digest = hashlib.md5(f"{page.id}:".encode(), usedforsecurity=False)  # skipcq: PTC-W1003
     for name in sorted(files):
@@ -562,7 +559,8 @@ def clear_pages_in_postgres(batch_size, dry_run, verbose):
 @click.option("--dry-run", is_flag=True, help="Only count the pages, change nothing")
 @click.option("-v", "--verbose", count=True)
 def move_pages_to_postgres(batch_size, dry_run, verbose):
-    """Moves every result page kept in storage back into the database, as JSON (with float32 values).
+    """Moves every result page kept in storage back into the database, as JSON (with float32 values, and the error
+    of an averaged page under data.error).
 
     The database reads the pages from itself again.
 
@@ -605,7 +603,10 @@ def move_pages_to_postgres(batch_size, dry_run, verbose):
                 size = sum(len(body) for body in files.values())
                 if size != page.size:
                     raise click.ClickException(f"Page {page.page_id}: {page.key} has {size} bytes, not {page.size}")
-                page_dict = result_format().json_page(*result_format().read_page(files))
+                # the error too, so that a page copied to storage again keeps it
+                page_dict = result_format().json_page(
+                    *result_format().read_page(files), error=result_format().read_error(files)
+                )
                 bodies[page.page_id] = gzip.compress(json.dumps(page_dict).encode())
             with con.begin():
                 lock_simulations(con, (page.simulation_id for page in batch))

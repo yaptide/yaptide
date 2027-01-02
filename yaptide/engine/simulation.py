@@ -300,10 +300,13 @@ class PageWriter:
         self.revision = result_storage.new_revision()
         self.written: list[str] = []
 
-    def __call__(self, name: str, number: int, page: dict, values: np.ndarray) -> dict:
-        """Stores a merged page; the page entry store_results takes"""
+    def __call__(
+        self, name: str, number: int, page: dict, values: np.ndarray, error: Optional[np.ndarray] = None
+    ) -> dict:
+        """Stores a merged page, with its error if it has one; the page entry store_results takes"""
         prefix = result_storage.page_prefix(self.simulation_id, name, number, self.revision)
-        size = result_storage.put_page_files(prefix, result_format.page_files(page, values))
+        files = result_format.page_files(page, values, error=error, error_type=results_merger.ERROR_TYPE)
+        size = result_storage.put_page_files(prefix, files)
         self.written.append(prefix)
         return {
             "metadata": page["metadata"],

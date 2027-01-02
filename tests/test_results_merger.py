@@ -14,7 +14,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 import zstandard
-from pymchelper.input_output import fromfilelist
+from pymchelper.input_output import AggregationType, fromfilelist
 
 from yaptide.batch import result_format, results_merger
 from yaptide.engine import simulation
@@ -74,7 +74,7 @@ def test_one_estimator_at_a_time(monkeypatch):
         lambda file: events.append(("read", Path(file).name)) or read(file),
     )
 
-    def store(name, number, page, values):
+    def store(name, number, page, values, error):
         """Notes the page"""
         events.append(("store", name))
         return {}
@@ -422,7 +422,7 @@ def test_a_fluka_file_cut_short_is_never_merged_as_whole(tmp_path: Path, unit: s
     ids=["shieldhit", "fluka"],
 )
 def test_averaged_pages_keep_their_spread(files: list):
-    """The spread of averaged pages, for the error stored later (#1729): the weighted sample standard deviation of
+    """The spread of averaged pages, which the stored error comes from: the weighted sample standard deviation of
     the tasks' values, weighted by their primaries
     """
     tasks_read = [results_merger.read_estimator(file) for file in files]
@@ -430,12 +430,175 @@ def test_averaged_pages_keep_their_spread(files: list):
     weights = np.array([float(estimator.number_of_primaries) for estimator in tasks_read])
     assert len(set(weights)) > 1
 
-    result, aggregators = results_merger.aggregate_files(files)
+    result, aggregators, tasks = results_merger.aggregate_files(files)
 
     mean = np.average(values, axis=0, weights=weights)
     spread = (weights[:, None] * (values - mean) ** 2).sum(axis=0)
     variance = spread / (weights.sum() - (weights**2).sum() / weights.sum())
     assert result.number_of_primaries == weights.sum()
+    assert tasks == len(files)
     np.testing.assert_allclose(np.ravel(aggregators[0].data), mean, rtol=1e-12)
     np.testing.assert_allclose(np.ravel(aggregators[0].stddev), np.sqrt(variance), rtol=1e-9, atol=1e-300)
     assert np.ravel(aggregators[0].stddev).any()
+
+
+def expected_error(files: list, page_index: int, error_type: str = results_merger.ERROR_TYPE) -> np.ndarray:
+    """The error of a page computed with numpy from the tasks' files: the weighted sample standard deviation of the
+    tasks' values (weights: primaries, as pymchelper), or the standard error of their mean weighted by primaries, each
+    task's value a mean of its primaries: sqrt(sum w_i (x_i - mean)^2 / ((n - 1) sum w_i))
+    """
+    tasks_read = [results_merger.read_estimator(file) for file in files]
+    values = np.array([np.ravel(estimator.pages[page_index].data_raw) for estimator in tasks_read])
+    weights = np.array([float(estimator.number_of_primaries) for estimator in tasks_read])
+    mean = np.average(values, axis=0, weights=weights)
+    variance = (weights[:, None] * (values - mean) ** 2).sum(axis=0) / (
+        weights.sum() - (weights**2).sum() / weights.sum()
+    )
+    if error_type == "stddev":
+        return np.sqrt(variance)
+    spread = (weights[:, None] * (values - mean) ** 2).sum(axis=0)
+    return np.sqrt(spread / ((len(weights) - 1) * weights.sum()))
+
+
+@pytest.mark.parametrize("task_dirs", [TASK_DIRS, FLUKA_TASK_DIRS], ids=["shieldhit", "fluka"])
+@pytest.mark.parametrize("error_type", ["stderr", "stddev"])
+def test_averaged_pages_store_their_error(tmp_path: Path, task_dirs: list, error_type: str, monkeypatch):
+    """Every averaged page of a merge of two tasks is written with its error, as float32, under error/: the kind the
+    merger is set to, named in both arrays' attributes, listed in the manifest
+    """
+    monkeypatch.setattr(results_merger, "ERROR_TYPE", error_type)
+    files = sorted(str(path) for task_dir in task_dirs for path in results_merger.result_files(task_dir))
+
+    manifest = results_merger.write_directory(files, tmp_path)
+
+    groups = {name: sorted(group) for name, group in results_merger.group_input_files(files).items()}
+    pages_checked = 0
+    for estimator in manifest["estimators"]:
+        for index, page in enumerate(estimator["pages"]):
+            assert set(page["files"]) == set(result_format.FILES + result_format.ERROR_FILES)
+            objects = page_files(tmp_path / estimator["name"] / str(page["page_number"]))
+            assert json.loads(objects[result_format.METADATA_FILE])["attributes"]["yaptide_error"] == error_type
+            kind, error = result_format.read_error(objects)
+            assert kind == error_type
+            assert len(error) == len(result_format.read_page(objects)[1])
+            expected = expected_error(groups[estimator["name"]], index, error_type)
+            # tasks of equal values: numpy's two passes leave a rounding error of the values' size, the aggregator 0
+            scale = np.abs(result_format.read_page(objects)[1]).max()
+            np.testing.assert_allclose(error, np.float32(expected), rtol=1e-6, atol=1e-12 * scale)
+            pages_checked += 1
+    assert pages_checked
+    # the fixtures' tasks differ, so the error is not all zeros
+    assert any(
+        any(result_format.read_error(page_files(page_dir))[1])
+        for page_dir in {path.parent for path in tmp_path.rglob(result_format.METADATA_FILE)}
+        if "error" not in page_dir.parts
+    )
+
+
+def test_one_task_stores_no_error(tmp_path: Path):
+    """A simulation of one task has no spread: its pages have no error objects and their zarr.json names none"""
+    files = [str(path) for path in sorted(TASK_DIRS[0].glob("*.bdo"))]
+
+    manifest = results_merger.write_directory(files, tmp_path)
+
+    for estimator in manifest["estimators"]:
+        for page in estimator["pages"]:
+            assert set(page["files"]) == set(result_format.FILES)
+            objects = page_files(tmp_path / estimator["name"] / str(page["page_number"]))
+            assert "yaptide_error" not in json.loads(objects[result_format.METADATA_FILE])["attributes"]
+            assert result_format.read_error(objects) is None
+
+
+@pytest.mark.parametrize("kind", [AggregationType.Sum, AggregationType.Concatenation, AggregationType.NoAggregation])
+def test_pages_not_averaged_have_no_error(tmp_path: Path, kind: AggregationType, monkeypatch):
+    """Summed, concatenated and not aggregated pages are stored without an error"""
+    monkeypatch.setattr(results_merger, "aggregation", lambda page: kind)
+    files = [str(path) for task_dir in TASK_DIRS for path in sorted(task_dir.glob("z_profile_*.bdo"))]
+
+    manifest = results_merger.write_directory(files, tmp_path)
+
+    assert len(manifest["estimators"]) == 1
+    estimator = manifest["estimators"][0]
+    assert all(set(page["files"]) == set(result_format.FILES) for page in estimator["pages"])
+
+
+def test_no_error_without_two_tasks_of_primaries():
+    """Two tasks, one of 0 primaries: one task's worth of values, so no spread, and no error"""
+    aggregator = results_merger.WeightedStatsAggregator()
+    aggregator.update(value=np.array([1.0, 2.0]), weight=100)
+    aggregator.update(value=np.array([3.0, 5.0]), weight=0)
+
+    assert results_merger.page_error(aggregator, 1) is None
+
+
+def test_a_task_of_no_primaries_is_not_counted(tmp_path: Path):
+    """A task file of 0 primaries adds nothing to the average, nor to the tasks the error is taken over"""
+    files = [str(path) for task_dir in TASK_DIRS for path in sorted(task_dir.glob("z_profile_*.bdo"))]
+    read = results_merger.read_estimator
+
+    def no_primaries_in_the_second(file):
+        """The second task's file, as if it ran no primaries"""
+        estimator = read(file)
+        if file == files[1]:
+            estimator.number_of_primaries = 0
+        return estimator
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(results_merger, "read_estimator", no_primaries_in_the_second)
+        _, _, tasks = results_merger.aggregate_files(files)
+        merged = results_merger.merge_estimator_files(files)
+
+    assert tasks == 1
+    assert all(page.error_raw is None for page in merged.pages)
+
+
+def test_standard_error_of_tasks_of_unequal_primaries():
+    """Tasks of w_i primaries each give means of variance sigma^2 / w_i: the standard error of their mean weighted by
+    primaries is sigma / sqrt(W), which the error estimates without bias; pymchelper's stderr would be too large
+    """
+    rng = np.random.default_rng(1729)
+    weights, sigma, bins = np.array([1000.0, 10.0]), 2.0, 200_000
+    values = rng.normal(5.0, sigma / np.sqrt(weights)[:, None], size=(2, bins))
+    aggregator = results_merger.WeightedStatsAggregator()
+    for value, weight in zip(values, weights, strict=True):
+        aggregator.update(value=value, weight=weight)
+
+    error = results_merger.page_error(aggregator, 2)
+
+    # the mean of the variance estimates is the true variance of the mean
+    assert np.mean(error.astype(np.float64) ** 2) == pytest.approx(sigma**2 / weights.sum(), rel=0.02)
+    assert np.mean(np.asarray(aggregator.stderr) ** 2) > 5 * sigma**2 / weights.sum()
+
+
+def test_bins_that_are_not_numbers_keep_the_error_of_the_others():
+    """A bin that is NaN in one task has a NaN error; every other bin keeps its error"""
+    aggregator = results_merger.WeightedStatsAggregator()
+    aggregator.update(value=np.array([1.0, 2.0, np.nan]), weight=100)
+    aggregator.update(value=np.array([3.0, 2.0, 4.0]), weight=100)
+
+    error = results_merger.page_error(aggregator, 2)
+
+    np.testing.assert_allclose(error[:2], [1.0, 0.0])
+    assert np.isnan(error[2])
+
+
+def test_engine_merge_stores_the_error_in_the_bucket(tmp_path: Path):
+    """A direct simulation's merge puts each averaged page's error next to its values, read back from the bucket"""
+    keys = store_task_results(TASK_DIRS, tmp_path, simulation_id=8)
+    writer = simulation.PageWriter(8)
+
+    estimators = simulation.merge_stored(keys, writer)
+
+    files = sorted(str(path) for task_dir in TASK_DIRS for path in sorted(task_dir.glob("*.bdo")))
+    groups = {name: sorted(group) for name, group in results_merger.group_input_files(files).items()}
+    for estimator in estimators:
+        for index, page in enumerate(estimator["pages"]):
+            stored = result_storage.get_page_files(page["stored"]["key"])
+            assert set(stored) == set(result_format.FILES + result_format.ERROR_FILES)
+            kind, error = result_format.read_error(stored)
+            assert kind == results_merger.ERROR_TYPE
+            expected = expected_error(groups[estimator["name"]], index)
+            scale = np.abs(result_format.read_page(stored)[1]).max()
+            np.testing.assert_allclose(error, np.float32(expected), rtol=1e-6, atol=1e-12 * scale)
+            # the page's size counts the error's objects too
+            assert page["stored"]["size"] == sum(len(body) for body in stored.values())

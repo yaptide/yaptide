@@ -169,12 +169,10 @@ def get_all_estimators(sim_id: int):
 
 def store_json_page(sim_id: int, estimator: EstimatorModel, page_dict: dict, revision: str) -> PageObjectModel:
     """Stores a page that came with its values (POST /results of a merge) in object storage as Zarr"""
-    data = dict(page_dict["data"])
-    values = data.pop("values")
     prefix = result_storage.page_prefix(
         sim_id, estimator.file_name, int(page_dict["metadata"]["page_number"]), revision
     )
-    size = result_storage.put_page_files(prefix, result_format.page_files(dict(page_dict, data=data), values))
+    size = result_storage.put_page_files(prefix, result_format.page_files_from_json(page_dict))
     return PageObjectModel(key=prefix, size=size, format=result_storage.ZARR_FORMAT)
 
 

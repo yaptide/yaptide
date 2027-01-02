@@ -13,8 +13,8 @@ from yaptide.utils.enums import InputType, SimulationType
 NSTAT_MATCH = r"NSTAT\s*\d*\s*\d*"
 
 
-def json_pages(name: str, number: int, page: dict, values: np.ndarray) -> dict:  # skipcq: PYL-W0613
-    """A merged page as JSON, values included: what POST /results takes"""
+def json_pages(_name: str, _number: int, page: dict, values: np.ndarray, _error: Optional[np.ndarray] = None) -> dict:
+    """A merged page as JSON, values included (the error is left out: the JSON pages never had one)"""
     return result_format.json_page(page, values.tolist())
 
 
@@ -23,8 +23,8 @@ def merge_simulation_outputs(output_dirs: list[Path], store: Optional[Callable] 
 
     Each page is aggregated by its normalisation and averages are weighted by primaries
     (yaptide/batch/results_merger.py). One estimator is merged at a time, one file at a time, and each of its pages
-    goes to store(estimator name, page number, page without values, values) before the next estimator is read; the
-    estimators hold what store returned for their pages, by default the pages as JSON with their values.
+    goes to store(estimator name, page number, page without values, values, error or None) before the next estimator
+    is read; the estimators hold what store returned for their pages, by default the pages as JSON with their values.
     The list is sorted by name, the same for every merge.
     """
     missing = [str(path) for path in output_dirs if not path.is_dir()]
