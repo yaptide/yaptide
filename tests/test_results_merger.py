@@ -529,6 +529,34 @@ def test_no_error_where_the_primaries_leave_it_undefined():
     assert results_merger.page_error(aggregator, 2) is None
 
 
+def test_a_bin_without_error_leaves_the_other_bins_theirs():
+    """A NaN or infinite value in one bin of a task makes that bin's error NaN; the other bins keep their error"""
+    aggregator = results_merger.WeightedStatsAggregator()
+    aggregator.update(value=np.array([1.0, np.nan, 2.0, 4.0]), weight=100)
+    aggregator.update(value=np.array([3.0, 1.0, np.inf, 6.0]), weight=100)
+
+    error = results_merger.page_error(aggregator, 2)
+
+    assert error.dtype == np.float32
+    np.testing.assert_array_equal(np.isnan(error), [False, True, True, False])
+    # equal weights: the standard error of two values is half their difference
+    np.testing.assert_allclose(error[[0, 3]], [1.0, 1.0], rtol=1e-6)
+
+
+def test_a_bin_without_error_is_stored_as_nan():
+    """The NaN of a bin without error goes through the page's objects and back"""
+    error = np.array([0.5, np.nan, 0.25], dtype=np.float32)
+    files = result_format.page_files(
+        {"dimensions": 1}, [1.0, 2.0, 3.0], error=error, error_type=results_merger.ERROR_TYPE
+    )
+
+    kind, values = result_format.read_error(files)
+
+    assert kind == results_merger.ERROR_TYPE
+    np.testing.assert_array_equal(np.isnan(values), [False, True, False])
+    np.testing.assert_allclose(np.asarray(values)[[0, 2]], [0.5, 0.25])
+
+
 def test_engine_merge_stores_the_error_in_the_bucket(tmp_path: Path):
     """A direct simulation's merge puts each averaged page's error next to its values, read back from the bucket"""
     keys = store_task_results(TASK_DIRS, tmp_path, simulation_id=8)

@@ -195,17 +195,22 @@ def aggregate_files(files: List[str]) -> Optional[Tuple[Estimator, List[Aggregat
 def page_error(aggregator: Aggregator, files: int) -> Optional[np.ndarray]:
     """The error of a page merged from files task files: ERROR_TYPE for an averaged page of more than one task, as
     float32; None for a page of one task (no spread), for a page summed, concatenated or not aggregated, and where the
-    tasks' primaries leave the spread undefined (a task of 0 primaries adds nothing)
+    tasks' primaries leave the spread undefined in every bin (a task of 0 primaries adds nothing).
+
+    A bin whose error is undefined on its own (a task's value there is NaN or infinite) is NaN, and only that bin: the
+    other bins keep their error.
     """
     if files < 2 or not isinstance(aggregator, WeightedStatsAggregator):
         return None
-    with np.errstate(divide="ignore", invalid="ignore"):
+    with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
         error = aggregator.error(error_type=ERROR_TYPE)
     if error is None:
         return None
     error = np.asarray(error, dtype=np.float32)
-    if not np.isfinite(error).all():
+    finite = np.isfinite(error)
+    if not finite.any():
         return None
+    error[~finite] = np.nan
     return error
 
 
