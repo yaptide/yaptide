@@ -310,3 +310,29 @@ def test_move_keeps_a_page_the_backend_stored_meanwhile(database, monkeypatch):
     assert scalar('SELECT count(*) FROM "Page" WHERE compressed_data IS NULL') == 0
     body = scalar('SELECT compressed_data FROM "Page" WHERE id = 1')
     assert json.loads(gzip.decompress(body)) == new
+
+
+def test_a_page_with_an_error_keeps_it_when_moved_back_and_copied_again(database):
+    """A page the backend stored with its error (an averaged page of several tasks): moved back into the database it
+    carries the error as JSON, and copied to storage again it has the same objects, the error's included
+    """
+    run("copy-pages-to-storage")
+    run("clear-pages-in-postgres")
+    page = old_page("dose", 0, 1)
+    values = page["data"].pop("values")
+    stored = result_format.page_files(page, values, error=[0.25, 0.125], error_type="stderr")
+    prefix = result_storage.page_prefix(1, "dose", 0, result_storage.new_revision())
+    size = result_storage.put_page_files(prefix, stored)
+    with engine().begin() as connection:
+        connection.exec_driver_sql(f"UPDATE \"PageObject\" SET key = '{prefix}', size = {size} WHERE page_id = 1")
+
+    run("move-pages-to-postgres")
+
+    moved = json.loads(gzip.decompress(scalar('SELECT compressed_data FROM "Page" WHERE id = 1')))
+    assert moved["data"]["error"] == {"type": "stderr", "values": [0.25, 0.125]}
+    assert result_format.page_files_from_json(moved) == stored
+    run("copy-pages-to-storage")
+    run("clear-pages-in-postgres")
+    with engine().connect() as connection:
+        key = connection.exec_driver_sql('SELECT key FROM "PageObject" WHERE page_id = 1').scalar()
+    assert result_format.read_error(result_storage.get_page_files(key)) == ("stderr", [0.25, 0.125])

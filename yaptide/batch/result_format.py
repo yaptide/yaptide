@@ -12,7 +12,8 @@ too: numpy and zstandard are used when there, gzip (zlib) otherwise. A page is t
 An averaged page merged from more than one task also has its error, the same way, as a second array under error/
 (error/zarr.json, error/c/0): one value per bin, the standard error or the standard deviation of the tasks' values
 that its attributes name (attributes.yaptide_error); the page's own attributes name it too, so a reader knows the error
-is there without asking for it.
+is there without asking for it. Zarr v3 lets only groups have children, so the error is opened by its own prefix
+(<page prefix>error/), as an array of its own, not as a child of the page's array.
 
 Any Zarr v3 reader opens the prefix (zarr-python, zarrita.js in the browser): one signed link per object. The values
 are flat, in the order pymchelper keeps them (Page.data_raw), as the JSON pages had them; a page of dimension 0 has one
@@ -247,6 +248,23 @@ def read_error(files: dict) -> Optional[tuple]:
     return meta["attributes"]["yaptide_error"], values
 
 
-def json_page(page: dict, values: list) -> dict:
-    """The page as the JSON pages had it, values included"""
-    return dict(page, data=dict(page["data"], values=values))
+def json_page(page: dict, values: list, error: Optional[tuple] = None) -> dict:
+    """The page as the JSON pages had it, values included; a page's error (its kind and values, as read_error gives
+    them) goes along under data.error, so that the page converted back (page_files_from_json) keeps it
+    """
+    data = dict(page["data"], values=values)
+    if error is not None:
+        kind, error_values = error
+        data["error"] = {"type": kind, "values": error_values}
+    return dict(page, data=data)
+
+
+def page_files_from_json(page_dict: dict, compress: bool = True) -> dict:
+    """The objects of a page that came as JSON (json_page), its values and error included"""
+    data = dict(page_dict["data"])
+    values = data.pop("values")
+    error = data.pop("error", None)
+    page = dict(page_dict, data=data)
+    if error is None:
+        return page_files(page, values, compress)
+    return page_files(page, values, compress, error["values"], error["type"])

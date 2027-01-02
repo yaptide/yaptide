@@ -78,3 +78,17 @@ def test_page_without_error():
     assert set(files) == set(result_format.FILES)
     assert "yaptide_error" not in json.loads(files[result_format.METADATA_FILE])["attributes"]
     assert result_format.read_error(files) is None
+
+
+def test_error_goes_along_as_json():
+    """A page's error carried in its JSON (data.error) gives the same objects back"""
+    error = [value / 10 for value in VALUES]
+    files = result_format.page_files(PAGE, VALUES, error=error, error_type="stderr")
+
+    page_dict = result_format.json_page(*result_format.read_page(files), error=result_format.read_error(files))
+
+    assert page_dict["data"]["error"]["type"] == "stderr"
+    assert result_format.page_files_from_json(page_dict) == files
+    assert result_format.page_files_from_json(result_format.json_page(PAGE, VALUES)) == result_format.page_files(
+        PAGE, VALUES
+    )

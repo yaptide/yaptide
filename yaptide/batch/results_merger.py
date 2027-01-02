@@ -43,8 +43,8 @@ MANIFEST = "results.json"
 # estimator fields that are not its metadata, and page fields that are not the page's (as pymchelper's JsonWriter)
 NOT_ESTIMATOR_METADATA = {"data", "data_raw", "error", "error_raw", "counter", "pages", "x", "y", "z"}
 NOT_PAGE_METADATA = {"data_raw", "error_raw", "estimator", "diff_axis1", "diff_axis2"}
-# the error stored with an averaged page: the standard error of its mean ("stderr", as pymchelper's convertmc gives
-# by default), or the standard deviation of the tasks' values ("stddev"); weighted by the tasks' primaries
+# the error stored with an averaged page: the standard error of its mean ("stderr"), or the standard deviation of the
+# tasks' values ("stddev", pymchelper's, weighted by the tasks' primaries); see page_error
 ERROR_TYPE = "stderr"
 
 
@@ -158,9 +158,9 @@ def add_estimator(estimator: Estimator, aggregators: List[Aggregator]) -> None:
         aggregator.update(value=page.data_raw, weight=estimator.number_of_primaries)
 
 
-def add_file(result: Estimator, aggregators: List[Aggregator], file: str, first_file: str) -> None:
-    """Reads a task's file and adds it to the files before it, which start with first_file. A function of its own, so
-    that the file's arrays can go before the next one is read
+def add_file(result: Estimator, aggregators: List[Aggregator], file: str, first_file: str) -> int:
+    """Reads a task's file and adds it to the files before it, which start with first_file; returns the file's
+    primaries. A function of its own, so that the file's arrays can go before the next one is read
     """
     estimator = read_estimator(file)
     # a file cut short between pages reads whole, with fewer pages: the shorter one is named
@@ -170,48 +170,54 @@ def add_file(result: Estimator, aggregators: List[Aggregator], file: str, first_
         raise ResultFileError(short, f"pages of the task files differ: {counts}")
     add_estimator(estimator, aggregators)
     result.number_of_primaries += estimator.number_of_primaries
+    return estimator.number_of_primaries
 
 
-def aggregate_files(files: List[str]) -> Optional[Tuple[Estimator, List[Aggregator]]]:
+def aggregate_files(files: List[str]) -> Optional[Tuple[Estimator, List[Aggregator], int]]:
     """Reads one estimator's task files one at a time into a pymchelper aggregator per page, as pymchelper's
-    fromfilelist does: the first file's estimator (its pages without values, its primaries those of all the files) and
-    the aggregators. None when the estimator has no pages but phase-space dumps.
+    fromfilelist does: the first file's estimator (its pages without values, its primaries those of all the files),
+    the aggregators and how many of the files have primaries (a file of 0 primaries adds nothing to an average). None
+    when the estimator has no pages but phase-space dumps.
     """
     result = read_estimator(files[0])
     if not result.pages:
         return None
     aggregators = [page_aggregator(page) for page in result.pages]
     add_estimator(result, aggregators)
+    tasks = int(result.number_of_primaries > 0)
     # the aggregators hold what they need of the first file's values
     for page in result.pages:
         page.data_raw = None
     for file in files[1:]:
-        add_file(result, aggregators, file, files[0])
+        tasks += add_file(result, aggregators, file, files[0]) > 0
         collect_garbage()
     result.file_counter = len(files)
-    return result, aggregators
+    return result, aggregators, tasks
 
 
-def page_error(aggregator: Aggregator, files: int) -> Optional[np.ndarray]:
-    """The error of a page merged from files task files: ERROR_TYPE for an averaged page of more than one task, as
-    float32; None for a page of one task (no spread), for a page summed, concatenated or not aggregated, and where the
-    tasks' primaries leave the spread undefined in every bin (a task of 0 primaries adds nothing).
+def page_error(aggregator: Aggregator, tasks: int) -> Optional[np.ndarray]:
+    """The error of a page averaged over tasks tasks of primaries, as float32; None for a page summed, concatenated or
+    not aggregated, and for fewer than two tasks with primaries (no spread).
 
-    A bin whose error is undefined on its own (a task's value there is NaN or infinite) is NaN, and only that bin: the
-    other bins keep their error.
+    The tasks' values x_i are means over w_i primaries each, so a task's variance is sigma^2 / w_i. With S the sum of
+    w_i (x_i - mean)^2 (the aggregator's variance_population is S / W, W the primaries of all the tasks), sigma^2 is
+    S / (n - 1) and the standard error of the mean, weighted by primaries, is sqrt(S / ((n - 1) W)). pymchelper's
+    stderr takes every task as equally precise; it is the same for tasks of equal primaries (as yaptide splits them),
+    and too large otherwise.
+
+    A bin whose values are not numbers (NaN, infinity) in some task gets such an error; the other bins keep theirs.
     """
-    if files < 2 or not isinstance(aggregator, WeightedStatsAggregator):
+    if tasks < 2 or not isinstance(aggregator, WeightedStatsAggregator):
         return None
-    with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
-        error = aggregator.error(error_type=ERROR_TYPE)
-    if error is None:
-        return None
-    error = np.asarray(error, dtype=np.float32)
-    finite = np.isfinite(error)
-    if not finite.any():
-        return None
-    error[~finite] = np.nan
-    return error
+    with np.errstate(divide="ignore", invalid="ignore"):
+        if ERROR_TYPE == "stddev":
+            error = np.asarray(aggregator.stddev, dtype=np.float64)
+        else:
+            # a new array: divided and rooted in place
+            error = np.asarray(aggregator.variance_population, dtype=np.float64)
+            error /= tasks - 1
+            np.sqrt(error, out=error)
+    return error.astype(np.float32)
 
 
 def merge_estimator_files(files: List[str]) -> Optional[Estimator]:
@@ -219,16 +225,16 @@ def merge_estimator_files(files: List[str]) -> Optional[Estimator]:
     pymchelper's aggregators, averages weighted by primaries. None when the estimator has no pages but phase-space
     dumps.
 
-    Each page holds its merged values (data_raw) and, for an averaged page of more than one task, their error
-    (error_raw, see page_error); other pages have error_raw None.
+    Each page holds its merged values (data_raw) and, for an averaged page of two or more tasks with primaries, their
+    error (error_raw, see page_error); other pages have error_raw None.
     """
     aggregated = aggregate_files(files)
     if aggregated is None:
         return None
-    result, aggregators = aggregated
+    result, aggregators, tasks = aggregated
     for page, aggregator in zip(result.pages, aggregators, strict=True):
         page.data_raw = aggregator.data
-        page.error_raw = page_error(aggregator, len(files))
+        page.error_raw = page_error(aggregator, tasks)
     return result
 
 
